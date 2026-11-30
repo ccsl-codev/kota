@@ -215,7 +215,7 @@ def test_one_release_end_to_end(env):
 
     tables = run_dir(env) / "tables"
     assert {p.name for p in tables.glob("*.parquet")} == {"holders.parquet", "metrics.parquet",
-                                                          "run.parquet", "cost.parquet"}
+                                                          "files.parquet", "run.parquet", "cost.parquet"}
     metrics = read(tables / "metrics.parquet")
     assert {m["attribution"] for m in metrics} == {"cregit-tokens", "git-blame-lines-c100",
                                                    "git-blame-lines-plain"}

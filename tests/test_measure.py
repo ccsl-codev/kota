@@ -213,7 +213,7 @@ def test_relation_input(tmp_path):
     rel = con.sql(f"SELECT * FROM read_parquet('{units}') WHERE path LIKE 'net/%'")
     out = measure(rel, release="r", attribution="a", subsystems=[NetOnly()],
                   identity=FakeIdentity(), affiliation=FakeAffiliation(),
-                  out_dir=tmp_path / "out", con=con)
+                  out_dir=tmp_path / "out", con=con, files=False)
     metrics = read(out["metrics"])
     assert set(out) == {"holders", "metrics"} and not (tmp_path / "out" / "files.parquet").exists()
     kernel = next(m for m in metrics if m["subsystem"] == ALL and m["layer"] == "person")

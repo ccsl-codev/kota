@@ -229,7 +229,7 @@ def measure(
     memory_limit: str = "2GB",
     tie_break: str = "units",
     con: duckdb.DuckDBPyConnection | None = None,
-    files: bool = False,
+    files: bool = True,
 ) -> dict[str, Path]:
     """Write ``holders``, ``metrics`` and, with ``files``, ``files`` Parquet under ``out_dir``.
 
