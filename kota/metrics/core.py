@@ -8,8 +8,11 @@ Ported from msr-code ``ctf/metrics.py`` and ``ctf/lorenz.py``; ties break by hol
 
 from __future__ import annotations
 
+import math
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Mapping
+
+from kota.metrics.owners import owner_counts
 
 FileHolders = Mapping[str, Mapping[str, int]]
 
@@ -184,6 +187,17 @@ def lorenz_curve(
     return x, y
 
 
+def fold_ratio(person_tf: int, firm_tf: int) -> float | None:
+    """person-TF / firm-TF; None when firm-TF is 0."""
+    return person_tf / firm_tf if firm_tf else None
+
+
+def gdi(person_tf: int, firm_tf: int) -> float | None:
+    """log2 of the fold ratio; None when the ratio is None or 0."""
+    r = fold_ratio(person_tf, firm_tf)
+    return math.log2(r) if r else None
+
+
 def summary(
     file_holders: FileHolders,
     threshold: float = EXPERT_THRESHOLD,
@@ -196,7 +210,9 @@ def summary(
     """All metrics of one subsystem at one layer.
 
     ``units``/``holders`` equal ``units_kept``/``holders_kept``; ``coverage`` is
-    ``units_kept / units_all``.
+    ``units_kept / units_all``. ``elephant_factor`` is the fewest holders with >= 50% of the
+    kept units. ``major_owners``/``minor_owners`` and their densities follow Pilone &
+    Meirelles (strict > 50%, ``owners.owner_counts``) with ``units_kept`` as the denominator.
     """
     exclude = frozenset(exclude)
     totals_all = holder_units(file_holders)
@@ -223,4 +239,5 @@ def summary(
         "gini": gini(totals),
         "lorenz_x": lx,
         "lorenz_y": ly,
+        **owner_counts({h: v for h, v in totals.items() if v > 0}, units_kept),
     }

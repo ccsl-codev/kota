@@ -237,3 +237,27 @@ def test_units_tie_break_does_not_depend_on_the_pseudonym_key():
             else:
                 id_differs += runs[0] != runs[1]
     assert id_differs > 0
+
+
+def test_summary_owners_use_the_kept_units():
+    s = summary({"a.c": {"p1": 50, "p2": 30}, "b.c": {"p3": 20}})
+    assert s["elephant_factor"] == 1
+    assert (s["major_owners"], s["minor_owners"]) == (2, 1)
+    assert (s["major_density"], s["minor_density"]) == (2 / 100, 1 / 100)
+    f = summary({"a.c": {"unknown": 100, "org-a": 30, "org-b": 10}}, exclude=NON_FIRMS)
+    assert (f["major_owners"], f["minor_owners"], f["major_density"]) == (1, 1, 1 / 40)
+    e = summary({})
+    assert (e["major_owners"], e["minor_owners"], e["major_density"], e["minor_density"]) == (
+        0, 0, None, None)
+
+
+def test_fold_ratio_and_gdi():
+    import math
+
+    from kota.metrics.core import fold_ratio, gdi
+    assert fold_ratio(654, 15) == pytest.approx(43.6)
+    assert gdi(654, 15) == pytest.approx(math.log2(43.6))
+    assert gdi(4, 4) == 0.0
+    assert gdi(2, 8) == -2.0
+    assert fold_ratio(3, 0) is None and gdi(3, 0) is None
+    assert fold_ratio(0, 2) == 0.0 and gdi(0, 2) is None

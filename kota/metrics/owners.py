@@ -93,3 +93,21 @@ def owner_density(
         return None
     major = len(major_owners(kept, total, strict))
     return {"major": major / total, "minor": (len(kept) - major) / total}
+
+
+def owner_counts(
+    units: Mapping[str, int],
+    total: int | None = None,
+    strict: bool = True,
+    exclude: Iterable[str] = frozenset(),
+) -> dict[str, int | float | None]:
+    """Major and minor owner counts and their densities; the densities are None when ``total`` < 1."""
+    kept = _kept(units, exclude)
+    if total is None:
+        total = sum(kept.values())
+    major = len(major_owners(kept, total, strict))
+    minor = len(kept) - major
+    big = total >= 1
+    return {"major_owners": major, "minor_owners": minor,
+            "major_density": major / total if big else None,
+            "minor_density": minor / total if big else None}

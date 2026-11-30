@@ -119,3 +119,14 @@ def test_parity_with_full_linux_csv(files, pony_factor, lines, contributors):
     assert len(minor_owners(units, total)) == contributors - pony_factor
     assert owner_density(units, total) == {
         "major": pony_factor / lines, "minor": (contributors - pony_factor) / lines}
+
+
+def test_owner_counts():
+    from kota.metrics.owners import owner_counts
+    assert owner_counts({"a": 50, "b": 30, "c": 20}, total=100) == {
+        "major_owners": 2, "minor_owners": 1, "major_density": 2 / 100, "minor_density": 1 / 100}
+    assert owner_counts({"a": 50, "b": 30, "c": 20}, total=100, strict=False)["major_owners"] == 1
+    assert owner_counts({"unknown": 60, "org-a": 30, "org-b": 10}, exclude={"unknown"}) == {
+        "major_owners": 1, "minor_owners": 1, "major_density": 1 / 40, "minor_density": 1 / 40}
+    assert owner_counts({}) == {
+        "major_owners": 0, "minor_owners": 0, "major_density": None, "minor_density": None}

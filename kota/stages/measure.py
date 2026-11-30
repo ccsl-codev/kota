@@ -1,4 +1,4 @@
-"""The measure stage: a units table to the ``holders`` and ``metrics`` tables.
+"""The measure stage: a units table to the ``holders``, ``metrics`` and ``files`` tables.
 
 DuckDB joins the units to the identity and affiliation adapters and groups them per file and
 holder; the metrics run in Python, per subsystem rule, subsystem and layer. Each rule also
@@ -8,6 +8,19 @@ The holders table keeps every holder, ``NON_FIRMS`` too; ``share`` is of all the
 the subsystem at that layer, ``share_firm`` of its firm units only (null for the pseudo ids
 and on the person layer). Every row names the identity and affiliation adapters and the
 tie-break rule. No output holds a name or an e-mail.
+
+Metrics: ``elephant_factor`` (fewest holders with >= 50% of the kept units) is on every row;
+``pony_factor`` repeats it on the person rows and is null on the firm rows. ``major_owners``
+is the strict > 50% count of Pilone & Meirelles, so it can exceed ``pony_factor`` by one on an
+exact half. ``fold_ratio`` (person-TF / firm-TF of the same rule and subsystem) and ``gdi``
+(its log2) are on the firm rows only.
+
+Files: one row per file and subsystem rule; ``subsystems`` lists the rule's subsystems of the
+file, sorted, ``[]`` when none (``(all)`` is left out). ``person_top_share`` is of the file's
+units, ``firm_units``/``firm_holders``/``firm_top_share`` count firms only (``NON_FIRMS``
+out). ``first_author_time``/``last_author_time``/``commits`` cover the surviving units only;
+the git-log creation date, last change and commit count of Pilone & Meirelles section 5, and
+``wc -l`` for token units, are not here.
 """
 
 from __future__ import annotations
@@ -21,7 +34,7 @@ from pathlib import Path
 import duckdb
 
 from kota.adapters.base import NON_FIRMS, AffiliationAdapter, IdentityAdapter, SubsystemAdapter
-from kota.metrics.core import TIE_BREAKS, summary
+from kota.metrics.core import TIE_BREAKS, fold_ratio, gdi, summary
 
 ALL = "(all)"
 LAYERS = {"person": frozenset(), "firm": NON_FIRMS}
@@ -29,6 +42,8 @@ KEYS = ("release", "attribution", "identity", "affiliation", "tie_break", "subsy
         "subsystem", "layer")
 _VIEW = "kota_units"
 _BATCH = 200_000
+_TYPES = {"pony_factor": "BIGINT", "fold_ratio": "DOUBLE", "gdi": "DOUBLE",
+          "major_density": "DOUBLE", "minor_density": "DOUBLE"}
 
 
 def _lit(value: object) -> str:
@@ -147,10 +162,57 @@ def _write_holders(con, keys: dict[str, str], out: Path) -> None:
         ) TO {_lit(out)} (FORMAT parquet)""")
 
 
+def _write_files(con, keys: dict[str, str], out: Path) -> None:
+    consts = ", ".join(f"{_lit(v)} AS {k}" for k, v in keys.items())
+    non_firms = ", ".join(_lit(h) for h in sorted(NON_FIRMS))
+    con.execute(f"""
+        COPY (
+            WITH t AS (
+                SELECT path, min(author_time) AS first_author_time,
+                       max(author_time) AS last_author_time,
+                       count(DISTINCT "commit")::BIGINT AS commits
+                FROM {_VIEW} GROUP BY path
+            ), p AS (
+                SELECT path, sum(units)::BIGINT AS units,
+                       count(*) FILTER (WHERE units > 0)::BIGINT AS person_holders,
+                       (max(units) / sum(units))::DOUBLE AS person_top_share
+                FROM kota_fh WHERE layer = 'person' GROUP BY path
+            ), f AS (
+                SELECT path, coalesce(sum(units) FILTER (WHERE holder NOT IN ({non_firms})), 0)::BIGINT AS firm_units,
+                       count(*) FILTER (WHERE holder NOT IN ({non_firms}) AND units > 0)::BIGINT AS firm_holders,
+                       (max(units) FILTER (WHERE holder NOT IN ({non_firms}))
+                        / nullif(sum(units) FILTER (WHERE holder NOT IN ({non_firms})), 0))::DOUBLE AS firm_top_share
+                FROM kota_fh WHERE layer = 'firm' GROUP BY path
+            ), s AS (
+                SELECT rule, path,
+                       coalesce(list(subsystem ORDER BY subsystem) FILTER (WHERE subsystem <> {_lit(ALL)}),
+                                []::VARCHAR[]) AS subsystems
+                FROM kota_part GROUP BY rule, path
+            )
+            SELECT {consts}, s.rule AS subsystem_rule, path, subsystems, units, person_holders,
+                   person_top_share, coalesce(firm_units, 0)::BIGINT AS firm_units,
+                   coalesce(firm_holders, 0)::BIGINT AS firm_holders, firm_top_share,
+                   first_author_time, last_author_time, commits
+            FROM s JOIN p USING (path) LEFT JOIN f USING (path) LEFT JOIN t USING (path)
+            ORDER BY subsystem_rule, path
+        ) TO {_lit(out)} (FORMAT parquet)""")
+
+
+def _firm_rows(rows: list[dict]) -> None:
+    person_tf = {(r["subsystem_rule"], r["subsystem"]): r["truck_factor"]
+                 for r in rows if r["layer"] == "person"}
+    for r in rows:
+        person = r["layer"] == "person"
+        p = person_tf[(r["subsystem_rule"], r["subsystem"])]
+        r["pony_factor"] = r["elephant_factor"] if person else None
+        r["fold_ratio"] = None if person else fold_ratio(p, r["truck_factor"])
+        r["gdi"] = None if person else gdi(p, r["truck_factor"])
+
+
 def _write_metrics(con, rows: list[dict], out: Path) -> None:
     cols = list(rows[0])
     _table(con, "kota_metrics", {
-        c: (_sql_type(vals), vals) for c in cols for vals in [[r[c] for r in rows]]
+        c: (_TYPES.get(c) or _sql_type(vals), vals) for c in cols for vals in [[r[c] for r in rows]]
     })
     con.execute(f"COPY kota_metrics TO {_lit(out)} (FORMAT parquet)")
 
@@ -167,12 +229,13 @@ def measure(
     memory_limit: str = "2GB",
     tie_break: str = "units",
     con: duckdb.DuckDBPyConnection | None = None,
+    files: bool = False,
 ) -> dict[str, Path]:
-    """Write ``holders.parquet`` and ``metrics.parquet`` under ``out_dir``; return their paths.
+    """Write ``holders``, ``metrics`` and, with ``files``, ``files`` Parquet under ``out_dir``.
 
     ``units`` is a Parquet path or a DuckDB relation with the columns path, commit,
     author_name, author_email, author_time and count; a relation needs ``con``, the
-    connection that made it. ``tie_break`` goes to ``metrics.summary``.
+    connection that made it. ``tie_break`` goes to ``metrics.summary``. Returns the paths.
     """
     if tie_break not in TIE_BREAKS:
         raise ValueError(f"tie_break must be one of {TIE_BREAKS}, not {tie_break!r}")
@@ -188,8 +251,11 @@ def measure(
             con.execute(f"SET temp_directory={_lit(tmp)}")
         _map_holders(con, identity, affiliation)
         parts = _partition(con, subsystems)
-        paths = {"holders": out_dir / "holders.parquet", "metrics": out_dir / "metrics.parquet"}
+        tables = ("holders", "metrics", "files") if files else ("holders", "metrics")
+        paths = {t: out_dir / f"{t}.parquet" for t in tables}
         _write_holders(con, keys, paths["holders"])
+        if files:
+            _write_files(con, keys, paths["files"])
         fh = _file_holders(con)
         rows = []
         for rule, subs in parts.items():
@@ -198,6 +264,7 @@ def measure(
                     sel = {p: fh[layer][p] for p in files if p in fh[layer]}
                     rows.append({**keys, "subsystem_rule": rule, "subsystem": sub, "layer": layer,
                                  **summary(sel, exclude=exclude, tie_break=tie_break)})
+        _firm_rows(rows)
         _write_metrics(con, rows, paths["metrics"])
         for t in ("kota_person", "kota_org", "kota_fh", "kota_part", "kota_metrics"):
             con.execute(f"DROP TABLE IF EXISTS {t}")

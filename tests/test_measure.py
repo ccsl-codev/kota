@@ -89,18 +89,22 @@ def run(tmp_path):
     aff = FakeAffiliation()
     out = measure(units, release="v0.1", attribution="test-tokens",
                   subsystems=[NetOnly(), TopDirAdapter(1)], identity=FakeIdentity(),
-                  affiliation=aff, out_dir=tmp_path / "out", memory_limit="256MB")
+                  affiliation=aff, out_dir=tmp_path / "out", memory_limit="256MB", files=True)
     return out, aff
 
 
 def test_outputs_have_the_columns(run):
     out, _ = run
-    holders, metrics = read(out["holders"]), read(out["metrics"])
+    holders, metrics, files = read(out["holders"]), read(out["metrics"]), read(out["files"])
     keys = ["release", "attribution", "identity", "affiliation", "tie_break", "subsystem_rule",
             "subsystem", "layer"]
     assert list(holders[0]) == keys + ["holder", "units", "share", "share_firm"]
-    assert list(metrics[0]) == keys + list(summary({"f": {"h": 1}}))
-    for rows in (holders, metrics):
+    assert list(metrics[0]) == keys + list(summary({"f": {"h": 1}})) + [
+        "pony_factor", "fold_ratio", "gdi"]
+    assert list(files[0]) == keys[:6] + [
+        "path", "subsystems", "units", "person_holders", "person_top_share", "firm_units",
+        "firm_holders", "firm_top_share", "first_author_time", "last_author_time", "commits"]
+    for rows in (holders, metrics, files):
         assert {(r["release"], r["attribution"], r["identity"], r["affiliation"], r["tie_break"])
                 for r in rows} == {("v0.1", "test-tokens", "fake-identity", "fake-affiliation", "units")}
 
@@ -211,6 +215,7 @@ def test_relation_input(tmp_path):
                   identity=FakeIdentity(), affiliation=FakeAffiliation(),
                   out_dir=tmp_path / "out", con=con)
     metrics = read(out["metrics"])
+    assert set(out) == {"holders", "metrics"} and not (tmp_path / "out" / "files.parquet").exists()
     kernel = next(m for m in metrics if m["subsystem"] == ALL and m["layer"] == "person")
     assert kernel["units"] == 200
     assert kernel["files"] == 2
@@ -282,3 +287,65 @@ def test_dataset_person_and_firm(dataset):
     assert firm.organization("carol@old.test") == PRE_GIT_IMPORT
     assert firm.organization("dan@none.test") == UNKNOWN
     assert firm.organization("missing@nowhere.test") == UNKNOWN
+
+
+def test_pony_factor_is_the_person_elephant_factor(run):
+    for m in read(run[0]["metrics"]):
+        if m["layer"] == "person":
+            assert m["pony_factor"] == m["elephant_factor"]
+        else:
+            assert m["pony_factor"] is None
+
+
+def test_fold_ratio_and_gdi_on_firm_rows(run):
+    import math
+    metrics = read(run[0]["metrics"])
+    tf = {(m["subsystem_rule"], m["subsystem"], m["layer"]): m["truck_factor"] for m in metrics}
+    checked = 0
+    for m in metrics:
+        if m["layer"] == "person":
+            assert m["fold_ratio"] is None and m["gdi"] is None
+            continue
+        p, f = tf[(m["subsystem_rule"], m["subsystem"], "person")], m["truck_factor"]
+        if f:
+            checked += 1
+            assert m["fold_ratio"] == pytest.approx(p / f)
+            assert m["gdi"] == pytest.approx(math.log2(p / f))
+        else:
+            assert m["fold_ratio"] is None and m["gdi"] is None
+    assert checked
+
+
+def test_files_table(run):
+    files = {(r["subsystem_rule"], r["path"]): r for r in read(run[0]["files"])}
+    assert len(files) == 2 * 4
+    a = files[("net-only", "net/core/a.c")]
+    assert a["subsystems"] == ["core", "netdev"]
+    assert (a["units"], a["person_holders"], a["person_top_share"]) == (100, 2, pytest.approx(0.6))
+    assert (a["firm_units"], a["firm_holders"], a["firm_top_share"]) == (60, 1, 1.0)
+    b = files[("net-only", "net/core/b.c")]
+    assert (b["firm_units"], b["firm_holders"], b["firm_top_share"]) == (100, 2, pytest.approx(0.9))
+    c = files[("net-only", "drivers/x/c.c")]
+    assert c["subsystems"] == []
+    assert (c["firm_units"], c["firm_holders"], c["firm_top_share"]) == (0, 0, None)
+    assert files[("top-dir-1", "README")]["subsystems"] == ["(root)"]
+    assert files[("top-dir-1", "drivers/x/c.c")]["subsystems"] == ["drivers"]
+
+
+def test_files_local_metrics(tmp_path):
+    t1, t2, t3 = datetime(2020, 1, 1), datetime(2022, 6, 1), datetime(2024, 3, 3)
+    rows = [
+        ("a.c", "c1", "Alice Example", "alice@corp.test", t2, 3),
+        ("a.c", "c2", "Bob Sample", "bob@free.test", t1, 4),
+        ("a.c", "c3", "Alice Example", "alice@corp.test", t3, 1),
+        ("a.c", "c3", "Carol Person", "carol@other.test", t3, 2),
+        ("b.c", "c1", "Alice Example", "alice@corp.test", t2, 5),
+    ]
+    out = measure(write_units(tmp_path / "u.parquet", rows), release="r", attribution="a",
+                  subsystems=[TopDirAdapter(1)], identity=FakeIdentity(),
+                  affiliation=FakeAffiliation(), out_dir=tmp_path / "out", files=True)
+    files = {r["path"]: r for r in read(out["files"])}
+    assert (files["a.c"]["first_author_time"], files["a.c"]["last_author_time"]) == (t1, t3)
+    assert (files["a.c"]["commits"], files["a.c"]["units"], files["a.c"]["person_holders"]) == (3, 10, 3)
+    assert (files["b.c"]["first_author_time"], files["b.c"]["last_author_time"]) == (t2, t2)
+    assert files["b.c"]["commits"] == 1
