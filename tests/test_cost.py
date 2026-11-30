@@ -4,7 +4,9 @@ import sys
 
 import pytest
 
-from kota.cost import measure, read_cost, tree_bytes
+import os
+
+from kota.cost import descendants, measure, read_cost, tree_bytes, tree_private_mb
 
 CHILD = (
     "import time\n"
@@ -31,7 +33,9 @@ def test_measure_writes_one_cost_row(tmp_path):
     rows = read_cost(cost)
     assert len(rows) == 1
     stored = rows[0]
-    assert set(stored) == {"release", "step", "settings", "wall_s", "cpu_s", "peak_rss_mb", "disk_mb"}
+    assert set(stored) == {"release", "step", "settings", "wall_s", "cpu_s", "peak_rss_mb",
+                           "private_mb", "disk_mb"}
+    assert stored["private_mb"] == pytest.approx(row["private_mb"])
     assert (stored["release"], stored["step"]) == ("v6.18", "lines")
     assert json.loads(stored["settings"]) == settings
     assert stored["wall_s"] == pytest.approx(row["wall_s"])
@@ -55,3 +59,31 @@ def test_tree_bytes(tmp_path):
     (tmp_path / "d").mkdir()
     (tmp_path / "d" / "f").write_bytes(b"abc")
     assert tree_bytes(tmp_path) == 3
+
+
+HOLD = (
+    "import sys, time\n"
+    "block = bytearray(160 * 1024 * 1024)\n"
+    "for i in range(0, len(block), 4096): block[i] = 1\n"
+    "time.sleep(1.0)\n"
+)
+
+
+def test_private_mb_counts_a_child_and_its_descendants(tmp_path):
+    grandchild = f"import subprocess, sys; subprocess.run([sys.executable, '-c', {HOLD!r}], check=True)"
+    with measure(tmp_path / "cost", "v6.18", "lines", {}, sample_s=0.1) as row:
+        subprocess.run([sys.executable, "-c", grandchild], check=True)
+    assert row["private_mb"] >= 160
+    assert read_cost(tmp_path / "cost")[0]["private_mb"] >= 160
+
+
+def test_private_mb_leaves_out_memory_after_the_child_ends(tmp_path):
+    subprocess.run([sys.executable, "-c", HOLD], check=True)
+    with measure(tmp_path / "cost", "v6.18", "lines", {}, sample_s=0.1) as row:
+        pass
+    assert row["private_mb"] < 160
+
+
+def test_tree_private_mb_of_this_process():
+    assert os.getpid() in descendants(os.getpid())
+    assert tree_private_mb(os.getpid()) > 0

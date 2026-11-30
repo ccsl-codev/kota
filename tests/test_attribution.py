@@ -16,7 +16,7 @@ from kota.adapters.attribution import (
     pilone_keeps,
     preset,
 )
-from kota.stages.blame import run_blame
+from kota.stages.blame import RefusedRepo, main, run_blame, write_commit_graph
 
 OLD_A = ("Dev A", "old-a@example.test")
 DEV_A = ("Dev A", "a@example.test")
@@ -247,3 +247,37 @@ def test_stage_with_no_files_writes_an_empty_part(repos, tmp_path):
     result = run_blame(PRESETS["plain"], repos["bare"], "v1.0", tmp_path / "out", paths=[])
     assert result.rows == 0
     assert read_lines(tmp_path / "out") == []
+
+
+def clone(repos, where: Path) -> Path:
+    target = where / "linux.git"
+    subprocess.run(["git", "clone", "-q", "--bare", str(repos["bare"]), str(target)], check=True)
+    return target
+
+
+def test_commit_graph_only_under_the_kota_work_root(repos, tmp_path):
+    root = tmp_path / "kota-work"
+    root.mkdir()
+    inside = clone(repos, root)
+    graph = write_commit_graph(inside, root=root)
+    assert graph.is_file()
+    units, _ = PRESETS["c100"].blame(inside, "v1.0", "b.c")
+    assert holders(units) == [(*OLD_A, 8)]
+    outside = clone(repos, tmp_path)
+    with pytest.raises(RefusedRepo):
+        write_commit_graph(outside, root=root)
+    assert not (outside / "objects" / "info" / "commit-graph").exists()
+
+
+def test_stage_refuses_a_commit_graph_outside_kota_work(repos, tmp_path, capsys):
+    outside = clone(repos, tmp_path)
+    with pytest.raises(RefusedRepo):
+        run_blame(PRESETS["c100"], outside, "v1.0", tmp_path / "out", commit_graph=True)
+    assert main([str(outside), "v1.0", str(tmp_path / "out2"), "--write-commit-graph"]) == 2
+    assert "refusing" in capsys.readouterr().err
+    assert not (outside / "objects" / "info" / "commit-graph").exists()
+
+
+def test_stage_cli_blames_any_repo_path(repos, tmp_path, capsys):
+    assert main([str(repos["work"]), "v1.0", str(tmp_path / "out"), "--preset", "plain", "--jobs", "2"]) == 0
+    assert capsys.readouterr().out.startswith("5 files, 28 lines")

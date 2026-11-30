@@ -7,9 +7,12 @@ revision. A file whose time limit passes falls back to plain blame and is logged
 
 from __future__ import annotations
 
+import argparse
 import csv
 import logging
 import multiprocessing
+import subprocess
+import sys
 import time
 from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
 from dataclasses import dataclass, field
@@ -18,10 +21,12 @@ from typing import Iterable
 
 import duckdb
 
-from kota.adapters.attribution import GitBlameLines
+from kota.adapters.attribution import PRESETS, GitBlameLines, git_dir
 from kota.adapters.base import Unit
 
 log = logging.getLogger("kota.blame")
+
+KOTA_WORK = Path.home() / "Projects" / "kota-work"
 
 COLUMNS = (
     "{'adapter': 'VARCHAR', 'rev': 'VARCHAR', 'path': 'VARCHAR', 'commit': 'VARCHAR', "
@@ -37,6 +42,20 @@ class BlameResult:
     parts: list[Path] = field(default_factory=list)
     fallbacks: list[tuple[str, str]] = field(default_factory=list)
     file_stats: list[tuple[str, int, float]] = field(default_factory=list)
+
+
+class RefusedRepo(RuntimeError):
+    pass
+
+
+def write_commit_graph(repo: Path, root: Path = KOTA_WORK) -> Path:
+    """``git commit-graph write --reachable``, only on a repository under ``root`` (KOTA's own)."""
+    gitdir = Path(git_dir(str(repo))).resolve()
+    if not gitdir.is_relative_to(Path(root).resolve()):
+        raise RefusedRepo(f"refusing to write a commit-graph in {gitdir}: not under {root}")
+    subprocess.run(["git", "--git-dir", str(gitdir), "commit-graph", "write", "--reachable"],
+                   check=True, capture_output=True)
+    return gitdir / "objects" / "info" / "commit-graph"
 
 
 def _quote(path: Path) -> str:
@@ -106,10 +125,13 @@ def run_blame(
     threads: int = 1,
     paths: list[str] | None = None,
     part_rows: int = 1_000_000,
+    commit_graph: bool = False,
 ) -> BlameResult:
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     repo = Path(repo)
+    if commit_graph:
+        write_commit_graph(repo)
     todo = list(adapter.files(repo, rev) if paths is None else paths)
     result = BlameResult(files=len(todo))
     writer = _PartWriter(out_dir, adapter.name, rev, memory_limit, threads, part_rows)
@@ -140,3 +162,30 @@ def run_blame(
     finally:
         result.parts = writer.close()
     return result
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="python -m kota.stages.blame")
+    parser.add_argument("repo", type=Path)
+    parser.add_argument("rev")
+    parser.add_argument("out_dir", type=Path)
+    parser.add_argument("--preset", choices=sorted(PRESETS), default="c100")
+    parser.add_argument("--jobs", type=int, default=1)
+    parser.add_argument("--memory-limit", default="1GB")
+    parser.add_argument("--write-commit-graph", action="store_true",
+                        help=f"write a commit-graph first; only for a repository under {KOTA_WORK}")
+    args = parser.parse_args(argv)
+    logging.basicConfig(level=logging.WARNING, format="%(message)s")
+    try:
+        result = run_blame(PRESETS[args.preset], args.repo, args.rev, args.out_dir, jobs=args.jobs,
+                           memory_limit=args.memory_limit, commit_graph=args.write_commit_graph)
+    except RefusedRepo as error:
+        print(f"kota: {error}", file=sys.stderr)
+        return 2
+    print(f"{result.files} files, {result.lines} lines, {result.rows} rows, "
+          f"{len(result.fallbacks)} fallbacks")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
