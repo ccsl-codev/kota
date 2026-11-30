@@ -1,0 +1,70 @@
+List of maintainers
+===================
+
+Descriptions of section entries
+-------------------------------
+
+	F: Files and directories with wildcard patterns.
+	   F:	drivers/net/	all files in and below drivers/net
+
+ALPHA DRIVER
+M:	Example Maintainer <maintainer@example.org>
+L:	alpha@lists.example.org
+S:	Maintained
+F:	drivers/alpha/
+
+ALPHA DRIVER CORE
+L:	Alpha-Core@lists.example.org (moderated for non-subscribers)
+F:	drivers/alpha/core/
+
+BETA HEADERS
+L:	beta@lists.example.org
+F:	include/beta/*.h
+
+DELTA NO LIST
+M:	Example Maintainer <maintainer@example.org>
+S:	Odd Fixes
+F:	drivers/alpha/core/delta.c
+
+EPSILON TWO LISTS
+L:	eps-a@lists.example.org
+L:	eps-b@lists.example.org
+F:	net/eps/
+
+ETA FILESYSTEM
+L:	eta@lists.example.org
+F:	fs/eta/
+X:	fs/eta/legacy/
+
+FILESYSTEMS
+L:	fsdevel@lists.example.org
+F:	fs/
+
+GAMMA DOCS
+L:	gamma@lists.example.org
+F:	Documentation/**/gamma*.rst
+
+IOTA LIBRARY
+L:	iota@lists.example.org
+F:	lib/iota?.c
+
+KAPPA SOUND
+L:	kappa@lists.example.org
+F:	sound/kappa
+
+LAMBDA KEYWORD
+M:	Example Maintainer <maintainer@example.org>
+N:	lambda
+
+THETA REGEX
+L:	theta@lists.example.org
+N:	theta
+
+ZETA TIE
+L:	zeta@lists.example.org
+F:	net/eps/
+
+THE REST
+L:	rest@lists.example.org
+F:	*
+F:	*/
