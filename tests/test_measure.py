@@ -1,0 +1,239 @@
+from collections import defaultdict
+from datetime import datetime
+
+import duckdb
+import pytest
+
+from kota.adapters.base import INDEPENDENT, NON_FIRMS, PRE_GIT_IMPORT, UNKNOWN
+from kota.adapters.subsystem import TopDirAdapter
+from kota.metrics.core import summary
+from kota.sources import ctp_dataset
+from kota.sources.ctp_dataset import DatasetFirm, DatasetPerson
+from kota.stages.measure import ALL, measure
+
+KEY = b"kota-test-key-not-secret"
+T = datetime(2024, 1, 2, 3, 4, 5)
+
+UNITS = [
+    ("net/core/a.c", "c1", "Alice Example", "alice@corp.test", T, 60),
+    ("net/core/a.c", "c2", "Bob Sample", "bob@free.test", T, 40),
+    ("net/core/b.c", "c3", "Alice Example", "alice@corp.test", T, 10),
+    ("net/core/b.c", "c4", "Carol Person", "carol@other.test", T, 90),
+    ("drivers/x/c.c", "c5", "Bob Sample", "bob@free.test", T, 30),
+    ("drivers/x/c.c", "c6", "Dan Nobody", "dan@nowhere.test", T, 70),
+    ("README", "c7", "Carol Person", "carol@other.test", T, 5),
+]
+NAMES_AND_EMAILS = {s for u in UNITS for s in (u[2], u[3])}
+PERSONS = {"Alice Example": "p-a", "Bob Sample": "p-b", "Carol Person": "p-c", "Dan Nobody": "p-d"}
+ORGS = {"corp.test": "corp", "other.test": "other", "free.test": "free-provider"}
+
+
+class FakeIdentity:
+    name = "fake-identity"
+
+    def person(self, author_name, author_email):
+        return PERSONS[author_name]
+
+
+class FakeAffiliation:
+    name = "fake-affiliation"
+
+    def __init__(self):
+        self.calls = []
+
+    def organization(self, author_email, when=None):
+        self.calls.append(when)
+        return ORGS.get(author_email.split("@")[1], INDEPENDENT)
+
+
+class NetOnly:
+    name = "net-only"
+
+    def subsystems(self, path):
+        if path.startswith("net/"):
+            return ["netdev", "core"] if path.endswith("a.c") else ["netdev"]
+        return []
+
+
+def write_units(path, rows=UNITS):
+    con = duckdb.connect()
+    con.execute('CREATE TABLE u (path VARCHAR, "commit" VARCHAR, author_name VARCHAR, '
+                'author_email VARCHAR, author_time TIMESTAMP, "count" BIGINT)')
+    con.executemany("INSERT INTO u VALUES (?, ?, ?, ?, ?, ?)", rows)
+    con.execute(f"COPY u TO '{path}' (FORMAT parquet)")
+    con.close()
+    return path
+
+
+def read(path):
+    con = duckdb.connect()
+    rel = con.sql(f"SELECT * FROM read_parquet('{path}')")
+    cols = rel.columns
+    rows = [dict(zip(cols, r)) for r in rel.fetchall()]
+    con.close()
+    return rows
+
+
+def file_holders(layer, paths):
+    fh = defaultdict(lambda: defaultdict(int))
+    for p, _, name, email, _, n in UNITS:
+        if p in paths:
+            h = PERSONS[name] if layer == "person" else ORGS.get(email.split("@")[1], INDEPENDENT)
+            fh[p][h] += n
+    return {p: dict(hc) for p, hc in fh.items()}
+
+
+@pytest.fixture
+def run(tmp_path):
+    units = write_units(tmp_path / "units.parquet")
+    aff = FakeAffiliation()
+    out = measure(units, release="v0.1", attribution="test-tokens",
+                  subsystems=[NetOnly(), TopDirAdapter(1)], identity=FakeIdentity(),
+                  affiliation=aff, out_dir=tmp_path / "out", memory_limit="256MB")
+    return out, aff
+
+
+def test_outputs_have_the_columns(run):
+    out, _ = run
+    holders, metrics = read(out["holders"]), read(out["metrics"])
+    assert list(holders[0]) == ["release", "attribution", "subsystem_rule", "subsystem", "layer",
+                                "holder", "units", "share"]
+    fields = list(summary({"f": {"h": 1}}))
+    assert list(metrics[0]) == ["release", "attribution", "subsystem_rule", "subsystem",
+                                "layer"] + fields
+    assert {(m["release"], m["attribution"]) for m in metrics} == {("v0.1", "test-tokens")}
+
+
+def test_one_row_per_rule_subsystem_and_layer(run):
+    metrics = read(run[0]["metrics"])
+    keys = sorted((m["subsystem_rule"], m["subsystem"], m["layer"]) for m in metrics)
+    expected = sorted((r, s, layer) for r, subs in [
+        ("net-only", [ALL, "netdev", "core"]),
+        ("top-dir-1", [ALL, "net", "drivers", "(root)"]),
+    ] for s in subs for layer in ("person", "firm"))
+    assert keys == expected
+
+
+@pytest.mark.parametrize("rule,subsystem,paths", [
+    ("net-only", ALL, {u[0] for u in UNITS}),
+    ("top-dir-1", ALL, {u[0] for u in UNITS}),
+    ("net-only", "netdev", {"net/core/a.c", "net/core/b.c"}),
+    ("net-only", "core", {"net/core/a.c"}),
+    ("top-dir-1", "drivers", {"drivers/x/c.c"}),
+])
+def test_metrics_equal_summary(run, rule, subsystem, paths):
+    metrics = read(run[0]["metrics"])
+    got = {m["layer"]: m for m in metrics if (m["subsystem_rule"], m["subsystem"]) == (rule, subsystem)}
+    for layer, exclude in (("person", frozenset()), ("firm", NON_FIRMS)):
+        want = summary(file_holders(layer, paths), exclude=exclude)
+        row = got[layer]
+        for k, v in want.items():
+            assert row[k] == pytest.approx(v), (layer, k)
+
+
+def test_holders_units_and_shares(run):
+    holders = read(run[0]["holders"])
+    sel = {(h["layer"], h["holder"]): h for h in holders
+           if (h["subsystem_rule"], h["subsystem"]) == ("net-only", "netdev")}
+    assert sel[("person", "p-a")]["units"] == 70
+    assert sel[("person", "p-c")]["units"] == 90
+    assert sel[("firm", "corp")]["units"] == 70
+    assert sel[("firm", "free-provider")]["units"] == 40
+    assert sel[("firm", "corp")]["share"] == pytest.approx(70 / 200)
+    totals = defaultdict(float)
+    for h in holders:
+        totals[(h["subsystem_rule"], h["subsystem"], h["layer"])] += h["share"]
+    assert all(v == pytest.approx(1.0) for v in totals.values())
+
+
+def test_affiliation_gets_the_author_time(run):
+    assert set(run[1].calls) == {T}
+
+
+def test_no_names_or_emails_in_outputs(run):
+    for path in run[0].values():
+        for row in read(path):
+            for v in row.values():
+                vals = v if isinstance(v, list) else [v]
+                assert not any(isinstance(s, str) and s in NAMES_AND_EMAILS for s in vals)
+
+
+def test_relation_input(tmp_path):
+    units = write_units(tmp_path / "units.parquet")
+    con = duckdb.connect()
+    rel = con.sql(f"SELECT * FROM read_parquet('{units}') WHERE path LIKE 'net/%'")
+    out = measure(rel, release="r", attribution="a", subsystems=[NetOnly()],
+                  identity=FakeIdentity(), affiliation=FakeAffiliation(),
+                  out_dir=tmp_path / "out", con=con)
+    metrics = read(out["metrics"])
+    kernel = next(m for m in metrics if m["subsystem"] == ALL and m["layer"] == "person")
+    assert kernel["units"] == 200
+    assert kernel["files"] == 2
+
+
+def test_relation_input_needs_its_connection(tmp_path):
+    units = write_units(tmp_path / "units.parquet")
+    rel = duckdb.connect().sql(f"SELECT * FROM read_parquet('{units}')")
+    with pytest.raises(ValueError):
+        measure(rel, release="r", attribution="a", subsystems=[NetOnly()],
+                identity=FakeIdentity(), affiliation=FakeAffiliation(), out_dir=tmp_path / "out")
+
+
+DATASET_ROWS = [
+    ("net/a.c", 0, "c1", "Alice Example", "Alice@Corp.test", "2024-01-02 03:04:05", "Alice Example", "alice@corp.test", "pid-alice", "Corp"),
+    ("net/a.c", 0, "c1", "Alice Example", "Alice@Corp.test", "2024-01-02 03:04:05", "Alice Example", "alice@corp.test", "pid-alice", "Corp"),
+    ("net/a.c", 1, "c1", "Alice Example", "Alice@Corp.test", "2024-01-02 03:04:05", "Alice Example", "alice@corp.test", "pid-alice", "Corp"),
+    ("net/a.c", 0, "c2", "Bob Sample", "bob@free.test", "2024-02-01 00:00:00", "Eve Committer", "eve@maint.test", None, "(Independent)"),
+    ("gpu/regs_sh_mask.h", 0, "c1", "Alice Example", "Alice@Corp.test", "2024-01-02 03:04:05", "Alice Example", "alice@corp.test", "pid-alice", "Corp"),
+    ("gpu/regs_offset.h", 0, "c1", "Alice Example", "Alice@Corp.test", "2024-01-02 03:04:05", "Alice Example", "alice@corp.test", "pid-alice", "Corp"),
+    ("gpu/regs_enum.h", 0, "c1", "Alice Example", "Alice@Corp.test", "2024-01-02 03:04:05", "Alice Example", "alice@corp.test", "pid-alice", "Corp"),
+    ("gpu/xenum.h", 0, "c3", "Carol Person", "carol@old.test", "2005-04-16 00:00:00", "Carol Person", "carol@old.test", "pid-carol", "(Pre-git import)"),
+    ("gpu/xenum.h", 0, "c4", "Dan Nobody", "dan@none.test", "2010-01-01 00:00:00", "Dan Nobody", "dan@none.test", "pid-dan", ""),
+]
+
+
+@pytest.fixture
+def dataset(tmp_path):
+    path = tmp_path / "fake-dataset.parquet"
+    con = duckdb.connect()
+    con.execute("CREATE TABLE d (file_path VARCHAR, is_structural BIGINT, original_commit_sha VARCHAR, "
+                "author_name VARCHAR, author_email VARCHAR, author_date VARCHAR, committer_name VARCHAR, "
+                "committer_email VARCHAR, personid VARCHAR, firm VARCHAR)")
+    con.executemany("INSERT INTO d VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", DATASET_ROWS)
+    con.execute(f"COPY d TO '{path}' (FORMAT parquet)")
+    con.close()
+    return path
+
+
+def test_dataset_units_follow_the_icsme_rules(dataset, tmp_path):
+    out = ctp_dataset.write_units(dataset, tmp_path / "units.parquet", memory_limit="256MB")
+    rows = sorted((r["path"], r["commit"], r["count"], r["author_time"]) for r in read(out))
+    assert rows == [
+        ("gpu/xenum.h", "c3", 1, datetime(2005, 4, 16)),
+        ("gpu/xenum.h", "c4", 1, datetime(2010, 1, 1)),
+        ("net/a.c", "c1", 2, datetime(2024, 1, 2, 3, 4, 5)),
+        ("net/a.c", "c2", 1, datetime(2024, 2, 1)),
+    ]
+    assert list(read(out)[0]) == ["path", "commit", "author_name", "author_email", "author_time", "count"]
+
+
+def test_dataset_identity_pairs_include_committers(dataset):
+    pairs = ctp_dataset.identity_pairs(dataset)
+    assert ("Eve Committer", "eve@maint.test") in pairs
+    assert ("Alice Example", "Alice@Corp.test") in pairs
+
+
+def test_dataset_person_and_firm(dataset):
+    person = DatasetPerson.from_dataset(dataset, secret=KEY)
+    firm = DatasetFirm.from_dataset(dataset)
+    assert person.name == "dataset-person" and firm.name == "dataset-firm"
+    a = person.person("Alice Example", "Alice@Corp.test")
+    assert a not in ("pid-alice", "Alice Example") and len(a) == 16
+    assert a == DatasetPerson({("Alice Example", "Alice@Corp.test"): "pid-alice"}, secret=KEY).person(
+        "Alice Example", "Alice@Corp.test")
+    assert person.person("Bob Sample", "bob@free.test") == person.person("Other Name", "BOB@free.test")
+    assert firm.organization("ALICE@corp.test") == "Corp"
+    assert firm.organization("bob@free.test") == INDEPENDENT
+    assert firm.organization("carol@old.test") == PRE_GIT_IMPORT
+    assert firm.organization("dan@none.test") == UNKNOWN
+    assert firm.organization("missing@nowhere.test") == UNKNOWN
