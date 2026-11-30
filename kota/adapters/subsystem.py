@@ -233,10 +233,58 @@ class TopDirAdapter:
         return ["/".join(dirs) if dirs else ROOT_LABEL]
 
 
+PILONE_MEIRELLES_2026 = (
+    ("/drivers/gpu/drm/i915", "i915"),
+    ("/drivers/gpu/drm", "drm"),
+    ("/drivers/media", "media"),
+    ("/arch/arm/mach-", "armSoC"),
+    ("/arch/arm/plat-", "armSoC"),
+    ("Documentation/ABI/testing/configfs-iio", "iio"),
+    ("Documentation/ABI/testing/sysfs-bus-iio", "iio"),
+    ("Documentation/devicetree/bindings/iio/", "iio"),
+    ("Documentation/iio/", "iio"),
+    ("drivers/iio/", "iio"),
+    ("drivers/staging/iio/", "iio"),
+    ("include/dt-bindings/iio/", "iio"),
+    ("include/linux/iio/", "iio"),
+    ("tools/iio/", "iio"),
+    ("kernel/", "kernel"),
+    ("/fs/", "fss"),
+)
+
+
+class PiloneMeirelles2026Adapter:
+    """The 7 subsystems of Pilone & Meirelles (VEM 2026), copied from their package.
+
+    Source: ``server/src/analysis/subsystems.ipynb``, cell 3, lines 1-18
+    (``subsystem_mappings``) and 20-24 (``find_node_subsystem``)::
+
+        for possible_key in subsystem_mappings:
+            if possible_key in node_identifier:
+                return subsystem_mappings[possible_key]
+        return "other"
+
+    Their identifiers start with ``/``, so the path gets one before matching. The first
+    substring found anywhere in the path wins; ``other`` is an empty list. Substring
+    matching puts ``arch/*/kernel/`` and ``rust/kernel/`` in ``kernel``, and leaves the
+    top directories ``kernel`` and ``fs`` (no trailing ``/``) unmatched.
+    """
+
+    name = "pilone-meirelles-2026"
+
+    def subsystems(self, path: str) -> list[str]:
+        ident = "/" + path.lstrip("/")
+        for key, sub in PILONE_MEIRELLES_2026:
+            if key in ident:
+                return [sub]
+        return []
+
+
 ADAPTERS = {
     MaintainersListAdapter.name: MaintainersListAdapter,
     MaintainersSectionAdapter.name: MaintainersSectionAdapter,
     "top-dir": TopDirAdapter,
+    PiloneMeirelles2026Adapter.name: PiloneMeirelles2026Adapter,
 }
 
 
