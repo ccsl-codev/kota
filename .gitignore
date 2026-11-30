@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+# run outputs and downloaded inputs stay out of git
+runs/
+cache/
+uv.lock.bak

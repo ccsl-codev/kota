@@ -1,0 +1,19 @@
+[project]
+name = "kota"
+version = "0.1.0"
+description = "KOTA (kNowledge Overhaul and Total Authorship): person and firm ownership concentration per Linux kernel subsystem, one run per release"
+requires-python = ">=3.12"
+dependencies = ["duckdb>=1.1"]
+
+[dependency-groups]
+dev = ["pytest>=8"]
+
+[project.scripts]
+kota = "kota.cli:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
