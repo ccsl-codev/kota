@@ -1,0 +1,167 @@
+import importlib.util
+import random
+from collections import Counter
+from pathlib import Path
+
+import pytest
+
+from kota.adapters import NON_FIRMS
+from kota.metrics import (
+    effective_holders,
+    elephant_factor,
+    file_experts,
+    gini,
+    hhi,
+    holder_units,
+    lorenz_curve,
+    summary,
+    truck_factor,
+)
+
+MSR_CODE = Path.home() / "Projects/ellians-master/2026.2-estudos-pesquisa-sistemas/msr-code"
+OLD_METRICS = MSR_CODE / "ctf/metrics.py"
+OLD_SIGNALS = MSR_CODE / "vendor/cbsoft-vem2026-corporate-truck-factor/analysis/signals.py"
+
+
+def _load(name, path):
+    if not path.exists():
+        pytest.skip(f"old code not found: {path}")
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+FIRM_FILES = {
+    "a.c": {"org-a": 10, "unknown": 90},
+    "b.c": {"independent": 50, "unknown": 50},
+    "c.c": {"org-a": 4, "org-b": 1, "unknown": 1000},
+}
+
+
+def test_empty_input():
+    assert file_experts({}) == {}
+    assert truck_factor({}) == (0, [])
+    assert truck_factor({"a.c": {}}) == (0, [])
+    assert elephant_factor({}) == 0
+    assert hhi({}) == 0.0
+    assert effective_holders({}) == 0.0
+    assert gini({}) == 0.0
+    assert lorenz_curve({}) == ([0.0, 1.0], [0.0, 1.0])
+    s = summary({})
+    assert (s["files"], s["units"], s["holders"], s["truck_factor"], s["elephant_factor"]) == (
+        0, 0, 0, 0, 0)
+
+
+def test_one_holder():
+    files = {"a.c": {"p1": 10}, "b.c": {"p1": 3}}
+    s = summary(files)
+    assert s["truck_factor"] == 1
+    assert s["truck_factor_removed"] == ["p1"]
+    assert s["elephant_factor"] == 1
+    assert s["hhi"] == 1.0
+    assert s["effective_holders"] == 1.0
+    assert s["gini"] == 0.0
+    assert (s["lorenz_x"], s["lorenz_y"]) == ([0.0, 1.0], [0.0, 1.0])
+    assert (s["files"], s["units"], s["holders"]) == (2, 13, 1)
+
+
+def test_ties_break_by_holder_id_and_loop_does_not_stop_early():
+    files = {"a.c": {"p1": 50, "p2": 50}, "b.c": {"p1": 50, "p2": 50}}
+    assert truck_factor(files) == (2, ["p2", "p1"])
+    files = {f: {"p1": 1, "p2": 1, "p3": 1} for f in ("a.c", "b.c", "c.c")}
+    assert truck_factor(files) == (3, ["p3", "p2", "p1"])
+
+
+def test_sole_expert_goes_first():
+    files = {
+        "a.c": {"p1": 100},
+        "b.c": {"p1": 100},
+        "c.c": {"p2": 100},
+        "d.c": {"p2": 50, "p3": 50},
+    }
+    assert truck_factor(files) == (2, ["p1", "p2"])
+
+
+def test_threshold_edge():
+    assert file_experts({"a.c": {"p1": 95, "p2": 5}}) == {"a.c": {"p1", "p2"}}
+    assert file_experts({"a.c": {"p1": 1901, "p2": 100}}) == {"a.c": {"p1"}}
+    twenty = {f"p{i}": 1 for i in range(20)}
+    assert file_experts({"a.c": twenty}) == {"a.c": set(twenty)}
+    assert file_experts({"a.c": {"p1": 90, "p2": 10}}, threshold=0.1) == {"a.c": {"p1", "p2"}}
+
+
+def test_no_holder_reaches_threshold_falls_back_to_largest():
+    holders = {f"p{i:02}": 1 for i in range(25)}
+    assert file_experts({"a.c": holders}) == {"a.c": {"p24"}}
+    holders["p03"] = 2
+    assert file_experts({"a.c": holders}) == {"a.c": {"p03"}}
+
+
+def test_firm_layer_rule():
+    assert file_experts(FIRM_FILES, exclude=NON_FIRMS) == {
+        "a.c": {"org-a"},
+        "c.c": {"org-a", "org-b"},
+    }
+    assert truck_factor(FIRM_FILES, exclude=NON_FIRMS) == (2, ["org-a", "org-b"])
+    assert truck_factor({"b.c": FIRM_FILES["b.c"]}, exclude=NON_FIRMS) == (0, [])
+    s = summary(FIRM_FILES, exclude=NON_FIRMS)
+    assert (s["files"], s["units"], s["holders"]) == (2, 15, 2)
+    assert s["elephant_factor"] == 1
+    assert s["hhi"] == pytest.approx(197 / 225)
+    assert s["effective_holders"] == pytest.approx(225 / 197)
+    assert holder_units(FIRM_FILES, exclude=NON_FIRMS) == Counter({"org-a": 14, "org-b": 1})
+
+
+def test_elephant_factor():
+    assert elephant_factor({"org-a": 50, "org-b": 30, "org-c": 20}) == 1
+    assert elephant_factor({"org-a": 49, "org-b": 31, "org-c": 20}) == 2
+    assert elephant_factor({"org-a": 25, "org-b": 25, "org-c": 25, "org-d": 25}) == 2
+    assert elephant_factor({"org-a": 50, "org-b": 30, "org-c": 20}, share=0.8) == 2
+    assert elephant_factor({"unknown": 900, "org-a": 10, "org-b": 10}, exclude=NON_FIRMS) == 1
+
+
+def test_concentration_values():
+    assert hhi({"p1": 1, "p2": 1}) == 0.5
+    assert effective_holders({"p1": 1, "p2": 1, "p3": 1, "p4": 1}) == pytest.approx(4)
+    assert gini({"p1": 1, "p2": 1}) == 0.0
+    assert gini({"p1": 1, "p2": 3}) == pytest.approx(0.25)
+    assert gini({"p1": 1, "p2": 3, "p3": 0}) == pytest.approx(0.25)
+
+
+def test_lorenz_matches_old_code_hard_coded():
+    # Expected values from ctf/lorenz.py lorenz_curve (numpy is not a KOTA dependency).
+    assert lorenz_curve({"p1": 3, "p2": 1}) == ([0.0, 0.5, 1.0], [0.0, 0.25, 1.0])
+    x, y = lorenz_curve({"org-a": 6, "org-b": 2, "org-c": 2, "unknown": 90}, exclude=NON_FIRMS)
+    assert x == pytest.approx([0, 1 / 3, 2 / 3, 1])
+    assert y == pytest.approx([0, 0.2, 0.4, 1])
+
+
+def _random_files(rng, firm_layer):
+    pool = (["org-a", "org-b", "org-c", "org-d", *sorted(NON_FIRMS)] if firm_layer
+            else [f"p{i}" for i in range(8)])
+    files = {}
+    for i in range(rng.randint(0, 12)):
+        holders = rng.sample(pool, rng.randint(1, len(pool)))
+        files[f"f{i}.c"] = {h: rng.choice([1, 2, 5, 20, 100]) for h in holders}
+    return files
+
+
+@pytest.mark.parametrize("firm_layer", [False, True])
+def test_parity_with_old_ctf_code(firm_layer):
+    old = _load("old_ctf_metrics", OLD_METRICS)
+    signals = _load("old_signals", OLD_SIGNALS)
+    exclude = NON_FIRMS if firm_layer else frozenset()
+    rng = random.Random(20261130 + firm_layer)
+    for _ in range(300):
+        files = _random_files(rng, firm_layer)
+        totals = Counter()
+        for hc in files.values():
+            totals.update(hc)
+        for t in (0.05, 0.2):
+            assert file_experts(files, t, exclude) == old.file_experts(files, t, exclude)
+            removed = old.greedy_removals(files, totals, t, exclude)
+            assert truck_factor(files, t, exclude) == (len(removed), removed)
+        kept = [v for h, v in totals.items() if h not in exclude]
+        assert hhi(totals, exclude) == pytest.approx(signals.hhi(kept))
+        assert gini(totals, exclude) == pytest.approx(signals.gini(kept))

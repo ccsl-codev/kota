@@ -1,0 +1,189 @@
+"""Ownership concentration metrics for one subsystem at one layer.
+
+A holder is a person id (person layer) or an organization id (firm layer). For the firm
+layer pass ``exclude=NON_FIRMS``: excluded holders are dropped before every computation.
+
+Ported from msr-code ``ctf/metrics.py`` and ``ctf/lorenz.py``; ties break by holder id.
+"""
+
+from __future__ import annotations
+
+from collections import Counter, defaultdict
+from collections.abc import Iterable, Mapping
+
+FileHolders = Mapping[str, Mapping[str, int]]
+
+EXPERT_THRESHOLD = 0.05
+ORPHAN_SHARE = 0.5
+ELEPHANT_SHARE = 0.5
+
+
+def holder_units(file_holders: FileHolders, exclude: Iterable[str] = frozenset()) -> Counter:
+    """Total units of each holder over all files, without the excluded holders."""
+    exclude = frozenset(exclude)
+    totals: Counter = Counter()
+    for hc in file_holders.values():
+        for h, c in hc.items():
+            if h not in exclude:
+                totals[h] += c
+    return totals
+
+
+def file_experts(
+    file_holders: FileHolders,
+    threshold: float = EXPERT_THRESHOLD,
+    exclude: Iterable[str] = frozenset(),
+) -> dict[str, set[str]]:
+    """Experts of each file: holders with >= ``threshold`` of the file's non-excluded units.
+
+    A file with no non-excluded unit is left out. When nobody reaches the threshold, the
+    largest holder is the expert.
+    """
+    exclude = frozenset(exclude)
+    experts = {}
+    for f, hc in file_holders.items():
+        hc = {h: c for h, c in hc.items() if h not in exclude}
+        total = sum(hc.values())
+        if not total:
+            continue
+        e = {h for h, c in hc.items() if c / total >= threshold}
+        if not e:
+            e = {max(sorted(hc), key=lambda h: (hc[h], h))}
+        experts[f] = e
+    return experts
+
+
+def truck_factor(
+    file_holders: FileHolders,
+    threshold: float = EXPERT_THRESHOLD,
+    exclude: Iterable[str] = frozenset(),
+    orphan_share: float = ORPHAN_SHARE,
+) -> tuple[int, list[str]]:
+    """Greedy file truck factor and the removed holders, in removal order.
+
+    Each step removes the holder who is the sole expert of the most files; when nobody is a
+    sole expert, the holder who is an expert of the most files that still have an expert.
+    The loop stops once more than ``orphan_share`` of the files have no expert.
+    """
+    exclude = frozenset(exclude)
+    experts = file_experts(file_holders, threshold, exclude)
+    n_files = len(experts)
+    if n_files == 0:
+        return 0, []
+    alive = {f: set(s) for f, s in experts.items()}
+    holder_files: dict[str, set[str]] = defaultdict(set)
+    sole: dict[str, set[str]] = defaultdict(set)
+    for f, s in alive.items():
+        for h in s:
+            holder_files[h].add(f)
+        if len(s) == 1:
+            sole[next(iter(s))].add(f)
+    candidates = {h for hc in file_holders.values() for h in hc} - exclude
+    orphaned: set[str] = set()
+    removed: list[str] = []
+    while candidates and len(orphaned) <= orphan_share * n_files:
+        best = max(sorted(candidates), key=lambda h: (len(sole.get(h) or ()), h))
+        if not sole.get(best):
+            best = max(sorted(candidates), key=lambda h: (
+                sum(1 for f in holder_files.get(h) or () if f not in orphaned), h))
+        removed.append(best)
+        candidates.discard(best)
+        orphaned.update(sole.pop(best, ()))
+        for f in holder_files.pop(best, ()):
+            s = alive[f]
+            s.discard(best)
+            if f in orphaned:
+                continue
+            if len(s) == 1:
+                sole[next(iter(s))].add(f)
+            elif not s:
+                orphaned.add(f)
+    return len(removed), removed
+
+
+def _kept(holders: Mapping[str, int], exclude: Iterable[str]) -> list[int]:
+    exclude = frozenset(exclude)
+    return [v for h, v in holders.items() if h not in exclude and v > 0]
+
+
+def elephant_factor(
+    holders: Mapping[str, int],
+    share: float = ELEPHANT_SHARE,
+    exclude: Iterable[str] = frozenset(),
+) -> int:
+    """The fewest holders whose units together reach >= ``share`` of all units."""
+    vals = sorted(_kept(holders, exclude), reverse=True)
+    total = sum(vals)
+    if not total:
+        return 0
+    cum = 0
+    for n, v in enumerate(vals, 1):
+        cum += v
+        if cum >= share * total:
+            return n
+    return len(vals)
+
+
+def hhi(holders: Mapping[str, int], exclude: Iterable[str] = frozenset()) -> float:
+    """Herfindahl-Hirschman index: the sum of squared unit shares (0 when empty)."""
+    vals = _kept(holders, exclude)
+    total = sum(vals)
+    return sum((v / total) ** 2 for v in vals) if total else 0.0
+
+
+def effective_holders(holders: Mapping[str, int], exclude: Iterable[str] = frozenset()) -> float:
+    """1 / HHI (0 when empty)."""
+    h = hhi(holders, exclude)
+    return 1 / h if h else 0.0
+
+
+def gini(holders: Mapping[str, int], exclude: Iterable[str] = frozenset()) -> float:
+    """Gini coefficient of the holders' units (0 when empty or one holder)."""
+    vals = sorted(_kept(holders, exclude))
+    n, total = len(vals), sum(vals)
+    if not n:
+        return 0.0
+    return 2 * sum(i * v for i, v in enumerate(vals, 1)) / (n * total) - (n + 1) / n
+
+
+def lorenz_curve(
+    holders: Mapping[str, int], exclude: Iterable[str] = frozenset()
+) -> tuple[list[float], list[float]]:
+    """Lorenz curve (x, y), holders ascending by units, from (0, 0) to (1, 1)."""
+    vals = sorted(_kept(holders, exclude))
+    n, total = len(vals), sum(vals)
+    if not n:
+        return [0.0, 1.0], [0.0, 1.0]
+    x, y, cum = [0.0], [0.0], 0
+    for i, v in enumerate(vals, 1):
+        cum += v
+        x.append(i / n)
+        y.append(cum / total)
+    return x, y
+
+
+def summary(
+    file_holders: FileHolders,
+    threshold: float = EXPERT_THRESHOLD,
+    orphan_share: float = ORPHAN_SHARE,
+    elephant_share: float = ELEPHANT_SHARE,
+    exclude: Iterable[str] = frozenset(),
+) -> dict:
+    """All metrics of one subsystem at one layer."""
+    exclude = frozenset(exclude)
+    totals = holder_units(file_holders, exclude)
+    tf, removed = truck_factor(file_holders, threshold, exclude, orphan_share)
+    lx, ly = lorenz_curve(totals)
+    return {
+        "files": len(file_experts(file_holders, threshold, exclude)),
+        "units": sum(totals.values()),
+        "holders": sum(1 for v in totals.values() if v > 0),
+        "truck_factor": tf,
+        "truck_factor_removed": removed,
+        "elephant_factor": elephant_factor(totals, elephant_share),
+        "hhi": hhi(totals),
+        "effective_holders": effective_holders(totals),
+        "gini": gini(totals),
+        "lorenz_x": lx,
+        "lorenz_y": ly,
+    }

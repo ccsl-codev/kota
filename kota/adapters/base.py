@@ -10,7 +10,8 @@ from typing import Iterator, Protocol
 UNKNOWN = "unknown"
 INDEPENDENT = "independent"
 FREE_PROVIDER = "free-provider"
-NON_FIRMS = frozenset({UNKNOWN, INDEPENDENT, FREE_PROVIDER})
+PRE_GIT_IMPORT = "pre-git-import"
+NON_FIRMS = frozenset({UNKNOWN, INDEPENDENT, FREE_PROVIDER, PRE_GIT_IMPORT})
 
 
 @dataclass(frozen=True)
