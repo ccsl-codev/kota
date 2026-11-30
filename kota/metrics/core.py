@@ -33,11 +33,12 @@ def file_experts(
     file_holders: FileHolders,
     threshold: float = EXPERT_THRESHOLD,
     exclude: Iterable[str] = frozenset(),
+    fallback_largest: bool = True,
 ) -> dict[str, set[str]]:
     """Experts of each file: holders with >= ``threshold`` of the file's non-excluded units.
 
     A file with no non-excluded unit is left out. When nobody reaches the threshold, the
-    largest holder is the expert.
+    largest holder is the expert if ``fallback_largest``; otherwise the file has no expert.
     """
     exclude = frozenset(exclude)
     experts = {}
@@ -47,7 +48,7 @@ def file_experts(
         if not total:
             continue
         e = {h for h, c in hc.items() if c / total >= threshold}
-        if not e:
+        if not e and fallback_largest:
             e = {max(sorted(hc), key=lambda h: (hc[h], h))}
         experts[f] = e
     return experts
@@ -58,15 +59,17 @@ def truck_factor(
     threshold: float = EXPERT_THRESHOLD,
     exclude: Iterable[str] = frozenset(),
     orphan_share: float = ORPHAN_SHARE,
+    fallback_largest: bool = True,
 ) -> tuple[int, list[str]]:
     """Greedy file truck factor and the removed holders, in removal order.
 
     Each step removes the holder who is the sole expert of the most files; when nobody is a
     sole expert, the holder who is an expert of the most files that still have an expert.
-    The loop stops once more than ``orphan_share`` of the files have no expert.
+    The loop stops once more than ``orphan_share`` of the files have no expert. Files with
+    no expert from the start (only when not ``fallback_largest``) count as orphaned.
     """
     exclude = frozenset(exclude)
-    experts = file_experts(file_holders, threshold, exclude)
+    experts = file_experts(file_holders, threshold, exclude, fallback_largest)
     n_files = len(experts)
     if n_files == 0:
         return 0, []
@@ -79,7 +82,7 @@ def truck_factor(
         if len(s) == 1:
             sole[next(iter(s))].add(f)
     candidates = {h for hc in file_holders.values() for h in hc} - exclude
-    orphaned: set[str] = set()
+    orphaned = {f for f, s in alive.items() if not s}
     removed: list[str] = []
     while candidates and len(orphaned) <= orphan_share * n_files:
         best = max(sorted(candidates), key=lambda h: (len(sole.get(h) or ()), h))
@@ -168,16 +171,29 @@ def summary(
     orphan_share: float = ORPHAN_SHARE,
     elephant_share: float = ELEPHANT_SHARE,
     exclude: Iterable[str] = frozenset(),
+    fallback_largest: bool = True,
 ) -> dict:
-    """All metrics of one subsystem at one layer."""
+    """All metrics of one subsystem at one layer.
+
+    ``units``/``holders`` equal ``units_kept``/``holders_kept``; ``coverage`` is
+    ``units_kept / units_all``.
+    """
     exclude = frozenset(exclude)
+    totals_all = holder_units(file_holders)
     totals = holder_units(file_holders, exclude)
-    tf, removed = truck_factor(file_holders, threshold, exclude, orphan_share)
+    tf, removed = truck_factor(file_holders, threshold, exclude, orphan_share, fallback_largest)
     lx, ly = lorenz_curve(totals)
+    units_all, units_kept = sum(totals_all.values()), sum(totals.values())
+    holders_kept = sum(1 for v in totals.values() if v > 0)
     return {
-        "files": len(file_experts(file_holders, threshold, exclude)),
-        "units": sum(totals.values()),
-        "holders": sum(1 for v in totals.values() if v > 0),
+        "files": len(file_experts(file_holders, threshold, exclude, fallback_largest)),
+        "units": units_kept,
+        "holders": holders_kept,
+        "units_all": units_all,
+        "units_kept": units_kept,
+        "coverage": units_kept / units_all if units_all else 0.0,
+        "holders_all": sum(1 for v in totals_all.values() if v > 0),
+        "holders_kept": holders_kept,
         "truck_factor": tf,
         "truck_factor_removed": removed,
         "elephant_factor": elephant_factor(totals, elephant_share),

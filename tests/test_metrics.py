@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from kota.adapters import NON_FIRMS
+from kota.adapters import NON_FIRMS, PRE_GIT_IMPORT
 from kota.metrics import (
     effective_holders,
     elephant_factor,
@@ -96,6 +96,37 @@ def test_no_holder_reaches_threshold_falls_back_to_largest():
     assert file_experts({"a.c": holders}) == {"a.c": {"p24"}}
     holders["p03"] = 2
     assert file_experts({"a.c": holders}) == {"a.c": {"p03"}}
+
+
+def test_no_fallback_leaves_file_without_expert():
+    holders = {f"p{i:02}": 1 for i in range(25)}
+    files = {"a.c": holders, "b.c": {"p00": 100}}
+    assert file_experts(files, fallback_largest=False) == {"a.c": set(), "b.c": {"p00"}}
+    assert truck_factor(files, fallback_largest=False) == (1, ["p00"])
+    assert truck_factor(files) == (2, ["p24", "p00"])
+    assert truck_factor({"a.c": holders}, fallback_largest=False) == (0, [])
+    s = summary(files, fallback_largest=False)
+    assert (s["files"], s["truck_factor"], s["truck_factor_removed"]) == (2, 1, ["p00"])
+
+
+def test_summary_coverage_on_firm_layer():
+    s = summary(FIRM_FILES, exclude=NON_FIRMS)
+    assert (s["units_all"], s["units_kept"]) == (1205, 15)
+    assert s["coverage"] == pytest.approx(15 / 1205)
+    assert (s["holders_all"], s["holders_kept"]) == (4, 2)
+    s = summary({"b.c": FIRM_FILES["b.c"]}, exclude=NON_FIRMS)
+    assert (s["units_all"], s["units_kept"], s["coverage"]) == (100, 0, 0.0)
+    assert summary({})["coverage"] == 0.0
+
+
+def test_pre_git_import_is_a_person_but_not_a_firm():
+    files = {"a.c": {PRE_GIT_IMPORT: 60, "p1": 40}}
+    person = summary(files)
+    assert (person["holders"], person["units"]) == (2, 100)
+    assert person["truck_factor_removed"] == [PRE_GIT_IMPORT, "p1"]
+    firm = summary(files, exclude=NON_FIRMS)
+    assert (firm["holders"], firm["units"], firm["coverage"]) == (1, 40, 0.4)
+    assert firm["truck_factor_removed"] == ["p1"]
 
 
 def test_firm_layer_rule():
