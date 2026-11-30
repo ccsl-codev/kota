@@ -1,0 +1,9 @@
+domain,organization_id,match,matched_domain,p_error
+example-corp.test,example-corp,exact,example-corp.test,0.01
+eu.example-corp.test,example-corp,suffix,example-corp.test,0.02
+example-labs.test,example-labs,exact,example-labs.test,0.01
+example-uni.test,example-uni,exact,example-uni.test,0.01
+lab.example-uni.test,example-uni-lab,exact,lab.example-uni.test,0.01
+alumni.example-uni.test,free-provider,exact,alumni.example-uni.test,0.0
+freemail.test,free-provider,exact,freemail.test,0.0
+cycle-a.test,cycle-a,exact,cycle-a.test,0.01

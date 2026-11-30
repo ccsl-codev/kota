@@ -1,0 +1,11 @@
+organization_id,name,kind,parent_company_id
+example-holding,Example Holding,company,
+example-corp,Example Corp,company,example-holding
+example-labs,Example Labs,project,example-corp
+example-uni,Example University,academic,
+example-uni-lab,Example University Lab,academic,example-uni
+cycle-a,Cycle A,company,cycle-b
+cycle-b,Cycle B,company,cycle-a
+free-provider,Free provider,free-provider,
+independent,Independent,independent,
+unknown,Unknown,unknown,
