@@ -179,7 +179,11 @@ def _read(text: str | None, path: str | os.PathLike | None) -> str:
 
 
 class MaintainersListAdapter:
-    """A subsystem is a mailing list (``L:``). Sections with no list take no part."""
+    """A subsystem is a mailing list (``L:``). Sections with no list take no part.
+
+    A section's depth is its largest matching depth; get_maintainer.pl keeps the depth
+    of the last matching ``F:`` line, and an ``N:`` match there sets 0 even after an ``F:``.
+    """
 
     name = "maintainers-list"
 
@@ -215,15 +219,14 @@ class TopDirAdapter:
     """A subsystem is the first ``depth`` directory levels of the path.
 
     A file with fewer directory levels gets all of them; a file at the root gets
-    ``ROOT_LABEL``.
+    ``ROOT_LABEL``. The name carries the depth: ``top-dir-2``.
     """
-
-    name = "top-dir"
 
     def __init__(self, depth: int = 2):
         if depth < 1:
             raise ValueError("depth must be at least 1")
         self.depth = depth
+        self.name = f"top-dir-{depth}"
 
     def subsystems(self, path: str) -> list[str]:
         dirs = path.split("/")[:-1][: self.depth]
@@ -233,11 +236,18 @@ class TopDirAdapter:
 ADAPTERS = {
     MaintainersListAdapter.name: MaintainersListAdapter,
     MaintainersSectionAdapter.name: MaintainersSectionAdapter,
-    TopDirAdapter.name: TopDirAdapter,
+    "top-dir": TopDirAdapter,
 }
 
 
 def make_subsystem_adapter(name: str, **kwargs):
+    """Build an adapter by name; ``top-dir-N`` is ``top-dir`` with ``depth=N``."""
+    m = re.fullmatch(r"top-dir-(\d+)", name)
+    if m:
+        depth = int(m.group(1))
+        if kwargs.setdefault("depth", depth) != depth:
+            raise ValueError(f"{name!r} conflicts with depth={kwargs['depth']}")
+        name = "top-dir"
     try:
         cls = ADAPTERS[name]
     except KeyError:

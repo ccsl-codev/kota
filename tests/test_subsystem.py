@@ -141,8 +141,13 @@ def test_factory():
     assert make_subsystem_adapter("maintainers-list", text=TEXT).name == "maintainers-list"
     assert make_subsystem_adapter("maintainers-section", path=FIXTURE).name == "maintainers-section"
     top = make_subsystem_adapter("top-dir", depth=3)
-    assert top.name == "top-dir" and top.depth == 3
-    assert make_subsystem_adapter("top-dir").depth == 2
+    assert top.name == "top-dir-3" and top.depth == 3
+    assert make_subsystem_adapter("top-dir").name == "top-dir-2"
+    named = make_subsystem_adapter("top-dir-4")
+    assert named.name == "top-dir-4" and named.depth == 4
+    assert make_subsystem_adapter("top-dir-3", depth=3).depth == 3
+    with pytest.raises(ValueError):
+        make_subsystem_adapter("top-dir-3", depth=2)
     with pytest.raises(ValueError):
         make_subsystem_adapter("nope")
 
