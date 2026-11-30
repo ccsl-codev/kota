@@ -1,19 +1,63 @@
-"""Identity adapters. Every person id is a truncated SHA-256 pseudonym, never a name."""
+"""Identity adapters. Every person id is a keyed pseudonym (HMAC-SHA256), never a name."""
 
 from __future__ import annotations
 
 import hashlib
+import hmac
+import os
 import re
+import secrets
 import unicodedata
 from collections import Counter
+from pathlib import Path
 from typing import Iterable
 
 _COMBINING = re.compile("[\u0300-\u036f]")
 _EXTRA = (("ø", "o"), ("ß", "ss"), ("æ", "ae"), ("ð", "o"))
 
 
-def pseudonym(key: str) -> str:
-    return hashlib.sha256(key.encode("utf-8")).hexdigest()[:16]
+KEY_ENV = "KOTA_PSEUDONYM_KEY"
+KEY_PATH = Path.home() / ".config" / "kota" / "pseudonym.key"
+
+
+class PseudonymKeyError(RuntimeError):
+    pass
+
+
+def load_key() -> bytes:
+    """The secret from ``KOTA_PSEUDONYM_KEY``, else from ``KEY_PATH``. No key is an error."""
+    value = os.environ.get(KEY_ENV, "").strip()
+    if not value and KEY_PATH.is_file():
+        value = KEY_PATH.read_text().strip()
+    if not value:
+        raise PseudonymKeyError(
+            f"no pseudonym key: set {KEY_ENV} or run `kota pseudonym-key init` to write {KEY_PATH}"
+        )
+    return value.encode("utf-8")
+
+
+def init_key(path: Path | None = None) -> Path:
+    """Write 32 random bytes, in hex, to a new file of mode 600. Never overwrite."""
+    path = Path(path or KEY_PATH)
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        raise PseudonymKeyError(f"{path} exists; refusing to overwrite it") from None
+    with os.fdopen(fd, "w") as handle:
+        handle.write(secrets.token_hex(32) + "\n")
+    return path
+
+
+def _resolve(secret: bytes | None) -> bytes:
+    secret = load_key() if secret is None else secret
+    if not secret:
+        raise PseudonymKeyError("the pseudonym key is empty")
+    return secret
+
+
+def pseudonym(key: str, secret: bytes) -> str:
+    return hmac.new(secret, key.encode("utf-8"), hashlib.sha256).hexdigest()[:16]
 
 
 def strip_accents(text: str) -> str:
@@ -49,18 +93,30 @@ class CregitUnify:
 
     The group's canonical key is the key that the most distinct (name, e-mail) pairs have;
     a tie takes the smallest key. The person id is the pseudonym of that key.
+    ``empty_email="merge"`` joins all pairs with an empty e-mail, as cregit does;
+    ``"separate"`` does not.
+    Differences that stay: cregit breaks a tie arbitrarily, not by the smallest key.
+    cregit also reads committer identities: the caller must pass committer pairs too.
     """
 
     name = "cregit-unify"
 
-    def __init__(self, pairs: Iterable[tuple[str, str]]) -> None:
+    def __init__(
+        self,
+        pairs: Iterable[tuple[str, str]],
+        secret: bytes | None = None,
+        empty_email: str = "merge",
+    ) -> None:
+        if empty_email not in ("merge", "separate"):
+            raise ValueError(f"empty_email must be 'merge' or 'separate', not {empty_email!r}")
+        self._secret = _resolve(secret)
         uf = _UnionFind()
         keys: Counter[str] = Counter()
         for author_name, author_email in set(pairs):
             key = name_key(author_name, author_email)
             keys[key] += 1
             uf.find(("k", key))
-            if author_email:
+            if author_email or empty_email == "merge":
                 uf.union(("k", key), ("e", author_email.lower()))
         best: dict[object, str] = {}
         for key, count in keys.items():
@@ -69,14 +125,14 @@ class CregitUnify:
             if held is None or (-count, key) < (-keys[held], held):
                 best[root] = key
         self._uf = uf
-        self._ids = {root: pseudonym(key) for root, key in best.items()}
+        self._ids = {root: pseudonym(key, self._secret) for root, key in best.items()}
 
     def person(self, author_name: str, author_email: str) -> str:
         key = name_key(author_name, author_email)
         for node in (("k", key), ("e", (author_email or "").lower())):
             if node in self._uf.parent:
                 return self._ids[self._uf.find(node)]
-        return pseudonym(key)
+        return pseudonym(key, self._secret)
 
 
 _ENTRY = re.compile(r"([^<]*)<([^>]*)>")
@@ -91,7 +147,8 @@ class Mailmap:
 
     name = "mailmap"
 
-    def __init__(self, text: str) -> None:
+    def __init__(self, text: str, secret: bytes | None = None) -> None:
+        self._secret = _resolve(secret)
         self._by_email: dict[str, list[str | None]] = {}
         self._by_pair: dict[tuple[str, str], list[str | None]] = {}
         for line in text.splitlines():
@@ -123,4 +180,4 @@ class Mailmap:
 
     def person(self, author_name: str, author_email: str) -> str:
         name, email = self.canonical(author_name, author_email)
-        return pseudonym(email.lower() if email else name.lower())
+        return pseudonym(email.lower() if email else name.lower(), self._secret)
