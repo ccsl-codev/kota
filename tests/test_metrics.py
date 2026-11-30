@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 
 from kota.adapters import NON_FIRMS, PRE_GIT_IMPORT
+from kota.adapters.identity import pseudonym
 from kota.metrics import (
     effective_holders,
     elephant_factor,
@@ -103,7 +104,8 @@ def test_no_fallback_leaves_file_without_expert():
     files = {"a.c": holders, "b.c": {"p00": 100}}
     assert file_experts(files, fallback_largest=False) == {"a.c": set(), "b.c": {"p00"}}
     assert truck_factor(files, fallback_largest=False) == (1, ["p00"])
-    assert truck_factor(files) == (2, ["p24", "p00"])
+    assert truck_factor(files, tie_break="id") == (2, ["p24", "p00"])
+    assert truck_factor(files) == (1, ["p00"])
     assert truck_factor({"a.c": holders}, fallback_largest=False) == (0, [])
     s = summary(files, fallback_largest=False)
     assert (s["files"], s["truck_factor"], s["truck_factor_removed"]) == (2, 1, ["p00"])
@@ -190,9 +192,48 @@ def test_parity_with_old_ctf_code(firm_layer):
         for hc in files.values():
             totals.update(hc)
         for t in (0.05, 0.2):
-            assert file_experts(files, t, exclude) == old.file_experts(files, t, exclude)
+            assert file_experts(files, t, exclude, tie_break="id") == old.file_experts(files, t, exclude)
             removed = old.greedy_removals(files, totals, t, exclude)
-            assert truck_factor(files, t, exclude) == (len(removed), removed)
+            assert truck_factor(files, t, exclude, tie_break="id") == (len(removed), removed)
         kept = [v for h, v in totals.items() if h not in exclude]
         assert hhi(totals, exclude) == pytest.approx(signals.hhi(kept))
         assert gini(totals, exclude) == pytest.approx(signals.gini(kept))
+
+
+def test_units_tie_break_prefers_more_units():
+    files = {"a.c": {"p1": 50}, "b.c": {"p2": 10}, "c.c": {"p3": 1}, "d.c": {"p4": 1}}
+    assert truck_factor(files, tie_break="id") == (3, ["p4", "p3", "p2"])
+    assert truck_factor(files) == (3, ["p1", "p2", "p4"])
+    assert file_experts({"a.c": {f"p{i:02}": 1 for i in range(25)}, "b.c": {"p07": 3}},
+                        fallback_largest=True)["a.c"] == {"p07"}
+    with pytest.raises(ValueError):
+        truck_factor(files, tie_break="name")
+
+
+def _rekey(files, secret):
+    return {f: {pseudonym(h, secret): c for h, c in hc.items()} for f, hc in files.items()}
+
+
+def test_units_tie_break_does_not_depend_on_the_pseudonym_key():
+    keys = (b"kota-test-key-one", b"kota-test-key-two")
+    rng = random.Random(7)
+    id_differs = 0
+    checked = 0
+    while checked < 200:
+        files = _random_files(rng, False)
+        totals = holder_units(files)
+        if len(set(totals.values())) < len(totals):
+            continue
+        checked += 1
+        back = [{pseudonym(h, k): h for h in totals} for k in keys]
+        for tb in ("units", "id"):
+            runs = []
+            for k, b in zip(keys, back):
+                m = summary(_rekey(files, k), tie_break=tb)
+                m["truck_factor_removed"] = [b[h] for h in m["truck_factor_removed"]]
+                runs.append(m)
+            if tb == "units":
+                assert runs[0] == runs[1]
+            else:
+                id_differs += runs[0] != runs[1]
+    assert id_differs > 0

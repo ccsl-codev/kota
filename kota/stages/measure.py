@@ -5,7 +5,9 @@ holder; the metrics run in Python, per subsystem rule, subsystem and layer. Each
 gets a kernel-wide row, subsystem ``(all)``. Layers: ``person`` (holder = person id, nothing
 excluded) and ``firm`` (holder = organization id, ``NON_FIRMS`` excluded from the metrics).
 The holders table keeps every holder, ``NON_FIRMS`` too; ``share`` is of all the units of
-the subsystem at that layer. No output holds a name or an e-mail.
+the subsystem at that layer, ``share_firm`` of its firm units only (null for the pseudo ids
+and on the person layer). Every row names the identity and affiliation adapters and the
+tie-break rule. No output holds a name or an e-mail.
 """
 
 from __future__ import annotations
@@ -19,11 +21,12 @@ from pathlib import Path
 import duckdb
 
 from kota.adapters.base import NON_FIRMS, AffiliationAdapter, IdentityAdapter, SubsystemAdapter
-from kota.metrics.core import summary
+from kota.metrics.core import TIE_BREAKS, summary
 
 ALL = "(all)"
 LAYERS = {"person": frozenset(), "firm": NON_FIRMS}
-KEYS = ("release", "attribution", "subsystem_rule", "subsystem", "layer")
+KEYS = ("release", "attribution", "identity", "affiliation", "tie_break", "subsystem_rule",
+        "subsystem", "layer")
 _VIEW = "kota_units"
 _BATCH = 200_000
 
@@ -122,15 +125,24 @@ def _file_holders(con) -> dict[str, dict[str, dict[str, int]]]:
     return fh
 
 
-def _write_holders(con, release: str, attribution: str, out: Path) -> None:
+def _write_holders(con, keys: dict[str, str], out: Path) -> None:
+    consts = ", ".join(f"{_lit(v)} AS {k}" for k, v in keys.items())
+    non_firms = ", ".join(_lit(h) for h in sorted(NON_FIRMS))
     con.execute(f"""
         COPY (
-            SELECT {_lit(release)} AS release, {_lit(attribution)} AS attribution,
-                   s.rule AS subsystem_rule, s.subsystem, f.layer, f.holder,
-                   sum(f.units)::BIGINT AS units,
-                   (sum(f.units) / sum(sum(f.units)) OVER (PARTITION BY s.rule, s.subsystem, f.layer))::DOUBLE AS share
-            FROM kota_fh f JOIN kota_part s USING (path)
-            GROUP BY s.rule, s.subsystem, f.layer, f.holder
+            WITH g AS (
+                SELECT s.rule AS subsystem_rule, s.subsystem, f.layer, f.holder,
+                       sum(f.units)::BIGINT AS units,
+                       f.layer = 'firm' AND f.holder NOT IN ({non_firms}) AS is_firm
+                FROM kota_fh f JOIN kota_part s USING (path)
+                GROUP BY ALL
+            )
+            SELECT {consts}, subsystem_rule, subsystem, layer, holder, units,
+                   (units / sum(units) OVER w)::DOUBLE AS share,
+                   CASE WHEN is_firm THEN
+                       (units / sum(units) FILTER (WHERE is_firm) OVER w)::DOUBLE END AS share_firm
+            FROM g
+            WINDOW w AS (PARTITION BY subsystem_rule, subsystem, layer)
             ORDER BY subsystem_rule, subsystem, layer, units DESC, holder
         ) TO {_lit(out)} (FORMAT parquet)""")
 
@@ -153,14 +165,19 @@ def measure(
     affiliation: AffiliationAdapter,
     out_dir: str | os.PathLike,
     memory_limit: str = "2GB",
+    tie_break: str = "units",
     con: duckdb.DuckDBPyConnection | None = None,
 ) -> dict[str, Path]:
     """Write ``holders.parquet`` and ``metrics.parquet`` under ``out_dir``; return their paths.
 
     ``units`` is a Parquet path or a DuckDB relation with the columns path, commit,
     author_name, author_email, author_time and count; a relation needs ``con``, the
-    connection that made it.
+    connection that made it. ``tie_break`` goes to ``metrics.summary``.
     """
+    if tie_break not in TIE_BREAKS:
+        raise ValueError(f"tie_break must be one of {TIE_BREAKS}, not {tie_break!r}")
+    keys = {"release": release, "attribution": attribution, "identity": identity.name,
+            "affiliation": affiliation.name, "tie_break": tie_break}
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     con, own = _attach_units(units, con)
@@ -172,16 +189,15 @@ def measure(
         _map_holders(con, identity, affiliation)
         parts = _partition(con, subsystems)
         paths = {"holders": out_dir / "holders.parquet", "metrics": out_dir / "metrics.parquet"}
-        _write_holders(con, release, attribution, paths["holders"])
+        _write_holders(con, keys, paths["holders"])
         fh = _file_holders(con)
         rows = []
         for rule, subs in parts.items():
             for sub, files in subs.items():
                 for layer, exclude in LAYERS.items():
                     sel = {p: fh[layer][p] for p in files if p in fh[layer]}
-                    rows.append({"release": release, "attribution": attribution,
-                                 "subsystem_rule": rule, "subsystem": sub, "layer": layer,
-                                 **summary(sel, exclude=exclude)})
+                    rows.append({**keys, "subsystem_rule": rule, "subsystem": sub, "layer": layer,
+                                 **summary(sel, exclude=exclude, tie_break=tie_break)})
         _write_metrics(con, rows, paths["metrics"])
         for t in ("kota_person", "kota_org", "kota_fh", "kota_part", "kota_metrics"):
             con.execute(f"DROP TABLE IF EXISTS {t}")

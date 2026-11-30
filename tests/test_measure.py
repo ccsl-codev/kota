@@ -96,12 +96,13 @@ def run(tmp_path):
 def test_outputs_have_the_columns(run):
     out, _ = run
     holders, metrics = read(out["holders"]), read(out["metrics"])
-    assert list(holders[0]) == ["release", "attribution", "subsystem_rule", "subsystem", "layer",
-                                "holder", "units", "share"]
-    fields = list(summary({"f": {"h": 1}}))
-    assert list(metrics[0]) == ["release", "attribution", "subsystem_rule", "subsystem",
-                                "layer"] + fields
-    assert {(m["release"], m["attribution"]) for m in metrics} == {("v0.1", "test-tokens")}
+    keys = ["release", "attribution", "identity", "affiliation", "tie_break", "subsystem_rule",
+            "subsystem", "layer"]
+    assert list(holders[0]) == keys + ["holder", "units", "share", "share_firm"]
+    assert list(metrics[0]) == keys + list(summary({"f": {"h": 1}}))
+    for rows in (holders, metrics):
+        assert {(r["release"], r["attribution"], r["identity"], r["affiliation"], r["tie_break"])
+                for r in rows} == {("v0.1", "test-tokens", "fake-identity", "fake-affiliation", "units")}
 
 
 def test_one_row_per_rule_subsystem_and_layer(run):
@@ -140,10 +141,54 @@ def test_holders_units_and_shares(run):
     assert sel[("firm", "corp")]["units"] == 70
     assert sel[("firm", "free-provider")]["units"] == 40
     assert sel[("firm", "corp")]["share"] == pytest.approx(70 / 200)
+    assert sel[("firm", "corp")]["share_firm"] == pytest.approx(70 / 160)
+    assert sel[("firm", "other")]["share_firm"] == pytest.approx(90 / 160)
+    assert sel[("firm", "free-provider")]["share_firm"] is None
+    assert sel[("person", "p-a")]["share_firm"] is None
     totals = defaultdict(float)
     for h in holders:
         totals[(h["subsystem_rule"], h["subsystem"], h["layer"])] += h["share"]
     assert all(v == pytest.approx(1.0) for v in totals.values())
+    firm = defaultdict(float)
+    for h in holders:
+        if h["share_firm"] is not None:
+            firm[(h["subsystem_rule"], h["subsystem"])] += h["share_firm"]
+    assert firm and all(v == pytest.approx(1.0) for v in firm.values())
+
+
+def _metrics_by_person(tmp_path, secret, tie_break):
+    from kota.adapters.identity import CregitUnify
+    units = tmp_path / "units.parquet"
+    if not units.exists():
+        write_units(units, TIE_UNITS)
+    ident = CregitUnify([(u[2], u[3]) for u in TIE_UNITS], secret=secret)
+    back = {ident.person(u[2], u[3]): u[2] for u in TIE_UNITS}
+    out = measure(units, release="r", attribution="a", subsystems=[TopDirAdapter(1)],
+                  identity=ident, affiliation=FakeAffiliation(), tie_break=tie_break,
+                  out_dir=tmp_path / f"out-{secret.decode()}-{tie_break}")
+    rows = []
+    for m in read(out["metrics"]):
+        if m["layer"] == "person":
+            m["truck_factor_removed"] = [back[h] for h in m["truck_factor_removed"]]
+            rows.append(m)
+    return sorted(rows, key=lambda m: m["subsystem"])
+
+
+TIE_UNITS = [(f"d/f{i}.c", f"c{i}", f"Person {i}", f"p{i}@corp.test", T, 10 + i) for i in range(6)]
+
+
+def test_two_pseudonym_keys_give_the_same_metrics_under_units(tmp_path):
+    a = _metrics_by_person(tmp_path, b"kota-key-one", "units")
+    b = _metrics_by_person(tmp_path, b"kota-key-two", "units")
+    assert a == b
+    assert a[0]["truck_factor_removed"] == ["Person 5", "Person 4", "Person 3", "Person 2"]
+
+
+def test_unknown_tie_break_is_refused(tmp_path):
+    with pytest.raises(ValueError):
+        measure(write_units(tmp_path / "u.parquet"), release="r", attribution="a", subsystems=[],
+                identity=FakeIdentity(), affiliation=FakeAffiliation(), tie_break="name",
+                out_dir=tmp_path / "out")
 
 
 def test_affiliation_gets_the_author_time(run):

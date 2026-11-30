@@ -9,13 +9,14 @@ Ported from msr-code ``ctf/metrics.py`` and ``ctf/lorenz.py``; ties break by hol
 from __future__ import annotations
 
 from collections import Counter, defaultdict
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 
 FileHolders = Mapping[str, Mapping[str, int]]
 
 EXPERT_THRESHOLD = 0.05
 ORPHAN_SHARE = 0.5
 ELEPHANT_SHARE = 0.5
+TIE_BREAKS = ("units", "id")
 
 
 def holder_units(file_holders: FileHolders, exclude: Iterable[str] = frozenset()) -> Counter:
@@ -29,18 +30,31 @@ def holder_units(file_holders: FileHolders, exclude: Iterable[str] = frozenset()
     return totals
 
 
+def _tie_key(file_holders: FileHolders, exclude: frozenset, tie_break: str) -> Callable[[str], tuple]:
+    """``units``: more total units over all files wins, then the id. ``id``: the id only."""
+    if tie_break == "id":
+        return lambda h: (h,)
+    if tie_break == "units":
+        totals = holder_units(file_holders, exclude)
+        return lambda h: (totals[h], h)
+    raise ValueError(f"tie_break must be one of {TIE_BREAKS}, not {tie_break!r}")
+
+
 def file_experts(
     file_holders: FileHolders,
     threshold: float = EXPERT_THRESHOLD,
     exclude: Iterable[str] = frozenset(),
     fallback_largest: bool = True,
+    tie_break: str = "units",
 ) -> dict[str, set[str]]:
     """Experts of each file: holders with >= ``threshold`` of the file's non-excluded units.
 
     A file with no non-excluded unit is left out. When nobody reaches the threshold, the
     largest holder is the expert if ``fallback_largest``; otherwise the file has no expert.
+    A tie for the largest holder breaks by ``tie_break``.
     """
     exclude = frozenset(exclude)
+    tie = _tie_key(file_holders, exclude, tie_break)
     experts = {}
     for f, hc in file_holders.items():
         hc = {h: c for h, c in hc.items() if h not in exclude}
@@ -49,7 +63,7 @@ def file_experts(
             continue
         e = {h for h, c in hc.items() if c / total >= threshold}
         if not e and fallback_largest:
-            e = {max(sorted(hc), key=lambda h: (hc[h], h))}
+            e = {max(sorted(hc), key=lambda h: (hc[h], *tie(h)))}
         experts[f] = e
     return experts
 
@@ -60,6 +74,7 @@ def truck_factor(
     exclude: Iterable[str] = frozenset(),
     orphan_share: float = ORPHAN_SHARE,
     fallback_largest: bool = True,
+    tie_break: str = "units",
 ) -> tuple[int, list[str]]:
     """Greedy file truck factor and the removed holders, in removal order.
 
@@ -67,9 +82,13 @@ def truck_factor(
     sole expert, the holder who is an expert of the most files that still have an expert.
     The loop stops once more than ``orphan_share`` of the files have no expert. Files with
     no expert from the start (only when not ``fallback_largest``) count as orphaned.
+    Ties break by ``tie_break``: ``units`` (the default) prefers the holder with more units
+    over all the files, then the id, so the result does not depend on the pseudonym key;
+    ``id`` is the rule of the old ctf code.
     """
     exclude = frozenset(exclude)
-    experts = file_experts(file_holders, threshold, exclude, fallback_largest)
+    tie = _tie_key(file_holders, exclude, tie_break)
+    experts = file_experts(file_holders, threshold, exclude, fallback_largest, tie_break)
     n_files = len(experts)
     if n_files == 0:
         return 0, []
@@ -85,10 +104,10 @@ def truck_factor(
     orphaned = {f for f, s in alive.items() if not s}
     removed: list[str] = []
     while candidates and len(orphaned) <= orphan_share * n_files:
-        best = max(sorted(candidates), key=lambda h: (len(sole.get(h) or ()), h))
+        best = max(sorted(candidates), key=lambda h: (len(sole.get(h) or ()), *tie(h)))
         if not sole.get(best):
             best = max(sorted(candidates), key=lambda h: (
-                sum(1 for f in holder_files.get(h) or () if f not in orphaned), h))
+                sum(1 for f in holder_files.get(h) or () if f not in orphaned), *tie(h)))
         removed.append(best)
         candidates.discard(best)
         orphaned.update(sole.pop(best, ()))
@@ -172,6 +191,7 @@ def summary(
     elephant_share: float = ELEPHANT_SHARE,
     exclude: Iterable[str] = frozenset(),
     fallback_largest: bool = True,
+    tie_break: str = "units",
 ) -> dict:
     """All metrics of one subsystem at one layer.
 
@@ -181,12 +201,13 @@ def summary(
     exclude = frozenset(exclude)
     totals_all = holder_units(file_holders)
     totals = holder_units(file_holders, exclude)
-    tf, removed = truck_factor(file_holders, threshold, exclude, orphan_share, fallback_largest)
+    tf, removed = truck_factor(file_holders, threshold, exclude, orphan_share, fallback_largest,
+                               tie_break)
     lx, ly = lorenz_curve(totals)
     units_all, units_kept = sum(totals_all.values()), sum(totals.values())
     holders_kept = sum(1 for v in totals.values() if v > 0)
     return {
-        "files": len(file_experts(file_holders, threshold, exclude, fallback_largest)),
+        "files": len(file_experts(file_holders, threshold, exclude, fallback_largest, tie_break)),
         "units": units_kept,
         "holders": holders_kept,
         "units_all": units_all,
