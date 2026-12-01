@@ -6,6 +6,12 @@ Presets:
   regular file. Raw identities (no ``.mailmap``), so the identity adapter decides, as for tokens.
 - ``plain``: Pilone & Meirelles (``repo_mining/path_to_blame.sh``): no ``-w``, ``-M`` or ``-C``;
   their file filter (``get_blame_info.sh:11``); git's ``.mailmap`` on, as in their numbers.
+  Their pipeline loses two files at v6.18 that KOTA keeps (90,605 files against their 90,603):
+  ``tools/testing/selftests/devices/probe/boards/Dell Inc.,XPS 13 9300.yaml``, whose spaces
+  break their unquoted shell (``path_to_blame.sh``), and
+  ``tools/testing/selftests/tc-testing/action-ebpf``, one line with no final newline, which
+  ``wc -l`` counts as 0, so their code skips it. KOTA lists paths with ``ls-tree -z`` and counts
+  the blamed lines, so both files keep their lines.
 """
 
 from __future__ import annotations

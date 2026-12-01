@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import bisect
 import hashlib
 import hmac
 import os
@@ -181,3 +182,165 @@ class Mailmap:
     def person(self, author_name: str, author_email: str) -> str:
         name, email = self.canonical(author_name, author_email)
         return pseudonym(email.lower() if email else name.lower(), self._secret)
+
+
+_BLANKS = re.compile(r"[ \t\n]+")
+_ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
+
+
+def pilone_key(name: str, email: str) -> str:
+    """Their per-line key (``repo_mining/path_to_blame.sh:15-19``): ``awk`` joins the name fields
+    with one space and keeps the first field of ``<e-mail>``; ``tr '[:upper:]' '[:lower:]'``
+    lowers ASCII only. U+FFFD is removed, as their ``errors='ignore'`` read drops bad bytes."""
+    fields = [f for f in _BLANKS.split(name.replace("�", "")) if f]
+    mail = [f for f in _BLANKS.split("<" + email.replace("�", "") + ">") if f]
+    return (" ".join(fields) + " " + (mail[0] if mail else "")).translate(_ASCII_LOWER)
+
+
+def indel_ratio(a: str, b: str) -> float:
+    """``Levenshtein.ratio``: 1 - InDel distance / (len a + len b), from a bit-parallel LCS."""
+    if not a and not b:
+        return 1.0
+    if not a or not b:
+        return 0.0
+    masks: dict[str, int] = {}
+    for i, ch in enumerate(a):
+        masks[ch] = masks.get(ch, 0) | (1 << i)
+    full = (1 << len(a)) - 1
+    v = full
+    for ch in b:
+        u = v & masks.get(ch, 0)
+        v = ((v + u) | (v - u)) & full
+    total = len(a) + len(b)
+    return 1 - (total - 2 * (len(a) - v.bit_count())) / total
+
+
+def jaro_winkler(a: str, b: str, prefix_weight: float = 0.1) -> float:
+    """``Levenshtein.jaro_winkler``: Jaro, plus the common prefix (at most 4) when Jaro > 0.7."""
+    if not a and not b:
+        return 1.0
+    if not a or not b:
+        return 0.0
+    window = max(0, max(len(a), len(b)) // 2 - 1)
+    used = [False] * len(b)
+    hits_a = []
+    for i, ch in enumerate(a):
+        for j in range(max(0, i - window), min(len(b), i + window + 1)):
+            if not used[j] and b[j] == ch:
+                used[j] = True
+                hits_a.append(ch)
+                break
+    m = len(hits_a)
+    if not m:
+        return 0.0
+    hits_b = [b[j] for j in range(len(b)) if used[j]]
+    half = sum(x != y for x, y in zip(hits_a, hits_b)) // 2
+    sim = (m / len(a) + m / len(b) + (m - half) / m) / 3
+    if sim > 0.7:
+        prefix = 0
+        for x, y in zip(a[:4], b[:4]):
+            if x != y:
+                break
+            prefix += 1
+        sim += prefix * prefix_weight * (1 - sim)
+    return sim
+
+
+class PiloneAlias2026:
+    """Pilone & Meirelles' alias merge, ``dealias`` (``repo_mining/parse_repo_data.py:63-93``).
+
+    Each new key is compared with the canonical keys in the order they were made; the first
+    match wins (line 73), else the key becomes canonical (line 91). A match (lines 77-89): one
+    name is a substring of the other, or the e-mails are equal, or the Levenshtein ratio of the
+    names is >= 0.9, or it is in [0.7, 0.9) and the Jaro-Winkler of the e-mails (prefix weight
+    0.1) is > 0.9. Keys are ``pilone_key``. As in ``read_blame_info`` (lines 26-30), a key with
+    ``[bot]`` or without ``<`` ends its file: the keys after it in that file are not merged.
+
+    Change: their file order is ``os.listdir`` (line 14), not recorded. Here files are taken by
+    path, sorted by UTF-8 bytes (``file_order``). Inside a file, keys go as ``sort -rn`` in the
+    C locale gives them (``path_to_blame.sh:19``): line count down, then key bytes down
+    (``author_order``).
+
+    ``rows`` are ``(path, author_name, author_email, lines)``, from the ``plain`` preset, whose
+    blame already applies ``.mailmap``. The person id is the pseudonym of the canonical key; a
+    key never merged (after a ``[bot]`` key) is its own pseudonym.
+    """
+
+    name = "pilone-alias-2026"
+    file_order = "path-utf8-bytes"
+    author_order = "lines-desc-key-bytes-desc"
+
+    def __init__(self, rows: Iterable[tuple[str, str, str, int]], secret: bytes | None = None) -> None:
+        self._secret = _resolve(secret)
+        files: dict[str, Counter] = {}
+        for path, author_name, author_email, lines in rows:
+            files.setdefault(path, Counter())[pilone_key(author_name, author_email)] += lines
+        self._keys: list[str] = []
+        self._names: list[str] = []
+        self._emails: list[str] = []
+        self._joined = ""
+        self._starts: list[int] = []
+        self._first_name: dict[str, int] = {}
+        self._first_email: dict[str, int] = {}
+        self._canon: dict[str, int] = {}
+        self.dropped_files: list[str] = []
+        for path in sorted(files, key=_bytes):
+            keys = sorted(files[path].items(), key=lambda kv: (kv[1], _bytes(kv[0])), reverse=True)
+            for key, _ in keys:
+                if "[bot]" in key or "<" not in key:
+                    self.dropped_files.append(path)
+                    break
+                self._resolve_key(key)
+        self._ids = [pseudonym(key, self._secret) for key in self._keys]
+
+    def settings(self) -> dict:
+        return {"adapter": self.name, "file_order": self.file_order, "author_order": self.author_order}
+
+    def _resolve_key(self, key: str) -> int:
+        if key in self._canon:
+            return self._canon[key]
+        i = key.index("<")
+        name, email = key[:i - 1], key[i + 1:-1]
+        n = len(self._keys)
+        best = n
+        pos = self._joined.find(name)
+        if pos >= 0 and n:
+            best = bisect.bisect_right(self._starts, pos) - 1
+        for a in range(len(name) + 1):
+            for b in range(a, len(name) + 1):
+                k = self._first_name.get(name[a:b])
+                if k is not None and k < best:
+                    best = k
+        k = self._first_email.get(email)
+        if k is not None and k < best:
+            best = k
+        for k in range(best):
+            other = self._names[k]
+            if 20 * min(len(name), len(other)) < 7 * (len(name) + len(other)):
+                continue
+            ratio = indel_ratio(name, other)
+            if ratio >= 0.9 or (ratio >= 0.7 and jaro_winkler(email, self._emails[k]) > 0.9):
+                best = k
+                break
+        if best == n:
+            self._keys.append(key)
+            self._names.append(name)
+            self._emails.append(email)
+            self._starts.append(len(self._joined))
+            self._joined += name + "\x00"
+            self._first_name.setdefault(name, n)
+            self._first_email.setdefault(email, n)
+        self._canon[key] = best
+        return best
+
+    def canonicals(self) -> int:
+        return len(self._keys)
+
+    def person(self, author_name: str, author_email: str) -> str:
+        key = pilone_key(author_name, author_email)
+        k = self._canon.get(key)
+        return pseudonym(key, self._secret) if k is None else self._ids[k]
+
+
+def _bytes(text: str) -> bytes:
+    return text.encode("utf-8", "surrogateescape")

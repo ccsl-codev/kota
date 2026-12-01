@@ -281,3 +281,79 @@ def test_stage_refuses_a_commit_graph_outside_kota_work(repos, tmp_path, capsys)
 def test_stage_cli_blames_any_repo_path(repos, tmp_path, capsys):
     assert main([str(repos["work"]), "v1.0", str(tmp_path / "out"), "--preset", "plain", "--jobs", "2"]) == 0
     assert capsys.readouterr().out.startswith("5 files, 28 lines")
+
+
+def test_commit_graph_refused_while_another_repo_uses_it_as_an_alternate(repos, tmp_path):
+    root = tmp_path / "kota-work"
+    root.mkdir()
+    mirror = clone(repos, root)
+    pin = root / "pins" / "v1.0.git"
+    subprocess.run(["git", "clone", "-q", "--bare", "--shared", str(mirror), str(pin)], check=True)
+    work = root / "checkout"
+    subprocess.run(["git", "clone", "-q", "--shared", str(mirror), str(work)], check=True)
+    alternates = work / ".git" / "objects" / "info" / "alternates"
+    alternates.write_text("# shared\n" + os.path.relpath(mirror / "objects", alternates.parent.parent) + "\n")
+    with pytest.raises(RefusedRepo) as refused:
+        write_commit_graph(mirror, root=root)
+    message = str(refused.value)
+    assert "alternate" in message and str(pin.resolve()) in message
+    assert str((work / ".git").resolve()) in message
+    assert not (mirror / "objects" / "info" / "commit-graph").exists()
+    assert write_commit_graph(pin, root=root).is_file()
+
+
+def test_memory_guard_stops_new_files_and_lowers_jobs(repos, tmp_path, caplog):
+    readings = iter([2000.0, 2000.0, 100.0, 3000.0])
+    calls = []
+
+    def fake() -> float:
+        calls.append(1)
+        return next(readings, 100.0)
+
+    with caplog.at_level(logging.WARNING, logger="kota.blame"):
+        result = run_blame(PRESETS["c100"], repos["bare"], "v1.0", tmp_path / "out", jobs=3,
+                           max_private_mb=1536, sampler=fake, guard_sample_s=0)
+    assert result.memory_stops == [(2000.0, 2), (3000.0, 1)]
+    guard = [m for m in caplog.messages if m.startswith("MEMORY-GUARD ")]
+    assert guard == ["MEMORY-GUARD private 2000 MiB > 1536 MiB: no new file until it falls; jobs now 2",
+                     "MEMORY-GUARD private 3000 MiB > 1536 MiB: no new file until it falls; jobs now 1"]
+    assert sorted(p for p, _, _ in result.file_stats) == PRESETS["c100"].files(repos["bare"], "v1.0")
+    assert result.lines == 1 + 1 + 1 + 10 + 8 + 8 + 1 + 1
+    assert calls
+
+
+def test_memory_guard_never_drops_below_one_job(repos, tmp_path):
+    result = run_blame(PRESETS["plain"], repos["bare"], "v1.0", tmp_path / "out", jobs=1,
+                       max_private_mb=1, sampler=lambda: 5000.0, guard_sample_s=0)
+    assert result.files == 5 and len(result.file_stats) == 5
+    assert result.memory_stops == []
+
+
+def test_stage_cli_writes_a_cost_row(repos, tmp_path):
+    from kota.cost import read_cost
+
+    out = tmp_path / "run" / "units"
+    assert main([str(repos["work"]), "v1.0", str(out), "--preset", "plain", "--max-private-mb", "4096"]) == 0
+    (row,) = read_cost(tmp_path / "run" / "cost")
+    assert (row["release"], row["step"]) == ("v1.0", "lines.plain")
+    assert row["private_mb"] > 0 and row["disk_mb"] > 0
+    assert '"max_private_mb": 4096' in row["settings"]
+    assert main([str(repos["work"]), "v1.0", str(tmp_path / "o2"), "--preset", "plain",
+                 "--cost-dir", str(tmp_path / "c2")]) == 0
+    assert len(read_cost(tmp_path / "c2")) == 1
+
+
+def test_plain_keeps_a_path_with_spaces_and_a_line_with_no_final_newline(tmp_path):
+    work = tmp_path / "w"
+    work.mkdir()
+    git(work, "init", "-q", "-b", "main")
+    board = work / "boards" / "Dell Inc.,XPS 13 9300.yaml"
+    board.parent.mkdir()
+    board.write_text("a: 1\nb: 2\n")
+    (work / "action-ebpf").write_bytes(b"one line, no newline")
+    git(work, "add", "-A")
+    git(work, "commit", "-qm", "two files")
+    lines = {}
+    for u in PRESETS["plain"].units(work, "HEAD"):
+        lines[u.path] = lines.get(u.path, 0) + u.count
+    assert lines == {"boards/Dell Inc.,XPS 13 9300.yaml": 2, "action-ebpf": 1}

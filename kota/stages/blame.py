@@ -3,6 +3,11 @@
 Output: ``<out_dir>/lines-NNNNN.parquet``, one row per Unit, with the adapter name and the
 revision. A file whose time limit passes falls back to plain blame and is logged as
 ``PLAIN-BLAME <path> after <N> s of -C100``, as the cregit fork does.
+
+Memory guard (``max_private_mb``): when the sampled private memory of this process tree is
+above the limit, no new file starts until it falls, the job count drops by one (not below 1),
+and ``MEMORY-GUARD ...`` is logged. A running blame is never stopped. The CLI writes a cost row
+(``kota.cost``) to ``--cost-dir``, by default ``<out_dir>/../cost``.
 """
 
 from __future__ import annotations
@@ -11,16 +16,18 @@ import argparse
 import csv
 import logging
 import multiprocessing
+import os
 import subprocess
 import sys
 import time
 from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Iterable
+from typing import Callable, Iterable
 
 import duckdb
 
+from kota import cost
 from kota.adapters.attribution import PRESETS, GitBlameLines, git_dir
 from kota.adapters.base import Unit
 
@@ -42,17 +49,43 @@ class BlameResult:
     parts: list[Path] = field(default_factory=list)
     fallbacks: list[tuple[str, str]] = field(default_factory=list)
     file_stats: list[tuple[str, int, float]] = field(default_factory=list)
+    memory_stops: list[tuple[float, int]] = field(default_factory=list)
 
 
 class RefusedRepo(RuntimeError):
     pass
 
 
+def alternate_users(objects: Path, root: Path) -> list[Path]:
+    """Repositories under ``root`` whose ``objects/info/alternates`` names ``objects``."""
+    target = Path(objects).resolve()
+    users = []
+    for top, _, names in os.walk(root):
+        info = Path(top)
+        if "alternates" not in names or info.name != "info" or info.parent.name != "objects":
+            continue
+        try:
+            lines = (info / "alternates").read_text(errors="replace").splitlines()
+        except OSError:
+            continue
+        for line in lines:
+            line = line.strip()
+            if line and not line.startswith("#") and (info.parent / line).resolve() == target:
+                users.append(info.parent.parent)
+                break
+    return sorted(users)
+
+
 def write_commit_graph(repo: Path, root: Path = KOTA_WORK) -> Path:
-    """``git commit-graph write --reachable``, only on a repository under ``root`` (KOTA's own)."""
+    """``git commit-graph write --reachable``, only on a repository under ``root`` (KOTA's own)
+    that no other repository under ``root`` uses as an alternate."""
     gitdir = Path(git_dir(str(repo))).resolve()
     if not gitdir.is_relative_to(Path(root).resolve()):
         raise RefusedRepo(f"refusing to write a commit-graph in {gitdir}: not under {root}")
+    users = alternate_users(gitdir / "objects", root)
+    if users:
+        raise RefusedRepo(f"refusing to write a commit-graph in {gitdir}: it is an alternate of "
+                          + ", ".join(str(u) for u in users))
     subprocess.run(["git", "--git-dir", str(gitdir), "commit-graph", "write", "--reachable"],
                    check=True, capture_output=True)
     return gitdir / "objects" / "info" / "commit-graph"
@@ -126,6 +159,9 @@ def run_blame(
     paths: list[str] | None = None,
     part_rows: int = 1_000_000,
     commit_graph: bool = False,
+    max_private_mb: float | None = None,
+    sampler: Callable[[], float] | None = None,
+    guard_sample_s: float = 1.0,
 ) -> BlameResult:
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -135,17 +171,32 @@ def run_blame(
     todo = list(adapter.files(repo, rev) if paths is None else paths)
     result = BlameResult(files=len(todo))
     writer = _PartWriter(out_dir, adapter.name, rev, memory_limit, threads, part_rows)
-    window = max(1, jobs) * 4
+    allowed = max(1, jobs)
+    guard = max_private_mb is not None
+    sample = sampler or (lambda: cost.tree_private_mb(os.getpid()))
+    last, sampled_at, paused = 0.0, None, False
     context = multiprocessing.get_context("spawn")
     try:
         with ProcessPoolExecutor(max_workers=max(1, jobs), mp_context=context) as pool:
             queue = iter(todo)
+            upcoming = next(queue, None)
             running = set()
             while True:
-                for path in queue:
-                    running.add(pool.submit(_blame_one, adapter, repo, rev, path))
-                    if len(running) >= window:
-                        break
+                while upcoming is not None and len(running) < (allowed if guard else allowed * 4):
+                    if guard and running:
+                        now = time.monotonic()
+                        if sampled_at is None or now - sampled_at >= guard_sample_s:
+                            last, sampled_at = sample(), now
+                        if last > max_private_mb:
+                            if not paused:
+                                paused, allowed = True, max(1, allowed - 1)
+                                result.memory_stops.append((last, allowed))
+                                log.warning("MEMORY-GUARD private %.0f MiB > %.0f MiB: no new file "
+                                            "until it falls; jobs now %d", last, max_private_mb, allowed)
+                            break
+                        paused = False
+                    running.add(pool.submit(_blame_one, adapter, repo, rev, upcoming))
+                    upcoming = next(queue, None)
                 if not running:
                     break
                 done, running = wait(running, return_when=FIRST_COMPLETED)
@@ -172,13 +223,23 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--preset", choices=sorted(PRESETS), default="c100")
     parser.add_argument("--jobs", type=int, default=1)
     parser.add_argument("--memory-limit", default="1GB")
+    parser.add_argument("--max-private-mb", type=float, default=1536,
+                        help="above this private memory (MiB) of the process tree, start no new "
+                             "file and run one job fewer")
+    parser.add_argument("--cost-dir", type=Path, help="default: <out_dir>/../cost")
     parser.add_argument("--write-commit-graph", action="store_true",
                         help=f"write a commit-graph first; only for a repository under {KOTA_WORK}")
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.WARNING, format="%(message)s")
+    adapter = PRESETS[args.preset]
+    settings = {**adapter.settings(), "jobs": args.jobs, "memory_limit": args.memory_limit,
+                "max_private_mb": args.max_private_mb}
+    cost_dir = args.cost_dir or args.out_dir.parent / "cost"
     try:
-        result = run_blame(PRESETS[args.preset], args.repo, args.rev, args.out_dir, jobs=args.jobs,
-                           memory_limit=args.memory_limit, commit_graph=args.write_commit_graph)
+        with cost.measure(cost_dir, args.rev, f"lines.{args.preset}", settings, out_dir=args.out_dir):
+            result = run_blame(adapter, args.repo, args.rev, args.out_dir, jobs=args.jobs,
+                               memory_limit=args.memory_limit, commit_graph=args.write_commit_graph,
+                               max_private_mb=args.max_private_mb)
     except RefusedRepo as error:
         print(f"kota: {error}", file=sys.stderr)
         return 2
