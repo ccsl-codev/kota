@@ -2,6 +2,9 @@
 name = "kota"
 version = "0.1.0"
 description = "KOTA (kNowledge Overhaul and Total Authorship): person and firm ownership concentration per Linux kernel subsystem, one run per release"
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
 requires-python = ">=3.12"
 dependencies = ["duckdb>=1.1"]
 

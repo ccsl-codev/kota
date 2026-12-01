@@ -18,3 +18,7 @@ Run uv with no `LD_LIBRARY_PATH` set.
 ## Privacy
 
 Outputs use pseudonymous person ids only. No output, test or log shows a person's name.
+
+## License
+
+Apache License 2.0. See [LICENSE](LICENSE).
