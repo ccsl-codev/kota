@@ -15,6 +15,11 @@ is the strict > 50% count of Pilone & Meirelles, so it can exceed ``pony_factor`
 exact half. ``fold_ratio`` (person-TF / firm-TF of the same rule and subsystem) and ``gdi``
 (its log2) are on the firm rows only.
 
+Expert rules: every metrics row opens its metrics with ``expert_rule`` and ``tau``.
+``expert_rules`` lists the (rule, τ) pairs to measure; the default is the share rule at
+τ = 0.05 alone. ``doa-avelino-2016`` (τ null) needs the ``history`` table
+(``kota.stages.history``); its experts are the DOA authors of each file, over the same files.
+
 Files: one row per file and subsystem rule; ``subsystems`` lists the rule's subsystems of the
 file, sorted, ``[]`` when none (``(all)`` is left out). ``person_top_share`` is of the file's
 units, ``firm_units``/``firm_holders``/``firm_top_share`` count firms only (``NON_FIRMS``
@@ -34,7 +39,8 @@ from pathlib import Path
 import duckdb
 
 from kota.adapters.base import NON_FIRMS, AffiliationAdapter, IdentityAdapter, SubsystemAdapter
-from kota.metrics.core import TIE_BREAKS, fold_ratio, gdi, summary
+from kota.metrics.core import EXPERT_THRESHOLD, SHARE_RULE, TIE_BREAKS, fold_ratio, gdi, summary
+from kota.metrics.doa import DOA_RULE
 
 ALL = "(all)"
 LAYERS = {"person": frozenset(), "firm": NON_FIRMS}
@@ -42,7 +48,8 @@ KEYS = ("release", "attribution", "identity", "affiliation", "tie_break", "subsy
         "subsystem", "layer")
 _VIEW = "kota_units"
 _BATCH = 200_000
-_TYPES = {"pony_factor": "BIGINT", "fold_ratio": "DOUBLE", "gdi": "DOUBLE",
+EXPERT_RULES = ((SHARE_RULE, EXPERT_THRESHOLD),)
+_TYPES = {"expert_rule": "VARCHAR", "tau": "DOUBLE", "pony_factor": "BIGINT", "fold_ratio": "DOUBLE", "gdi": "DOUBLE",
           "major_density": "DOUBLE", "minor_density": "DOUBLE"}
 
 
@@ -198,15 +205,27 @@ def _write_files(con, keys: dict[str, str], out: Path) -> None:
         ) TO {_lit(out)} (FORMAT parquet)""")
 
 
+def _row_key(r: dict) -> tuple:
+    return r["subsystem_rule"], r["subsystem"], r["expert_rule"], r["tau"]
+
+
 def _firm_rows(rows: list[dict]) -> None:
-    person_tf = {(r["subsystem_rule"], r["subsystem"]): r["truck_factor"]
-                 for r in rows if r["layer"] == "person"}
+    person_tf = {_row_key(r): r["truck_factor"] for r in rows if r["layer"] == "person"}
     for r in rows:
         person = r["layer"] == "person"
-        p = person_tf[(r["subsystem_rule"], r["subsystem"])]
+        p = person_tf[_row_key(r)]
         r["pony_factor"] = r["elephant_factor"] if person else None
         r["fold_ratio"] = None if person else fold_ratio(p, r["truck_factor"])
         r["gdi"] = None if person else gdi(p, r["truck_factor"])
+
+
+def _check_rule(rule: str, tau: float | None) -> tuple[str, float | None]:
+    if rule == SHARE_RULE and isinstance(tau, (int, float)) and 0 < tau <= 1:
+        return rule, float(tau)
+    if rule == DOA_RULE and tau is None:
+        return rule, None
+    raise ValueError(f"expert rule must be ({SHARE_RULE!r}, 0 < tau <= 1) or ({DOA_RULE!r}, None), "
+                     f"not ({rule!r}, {tau!r})")
 
 
 def _write_metrics(con, rows: list[dict], out: Path) -> None:
@@ -230,15 +249,23 @@ def measure(
     tie_break: str = "units",
     con: duckdb.DuckDBPyConnection | None = None,
     files: bool = True,
+    expert_rules: Sequence[tuple[str, float | None]] = EXPERT_RULES,
+    history: str | os.PathLike | None = None,
 ) -> dict[str, Path]:
     """Write ``holders``, ``metrics`` and, with ``files``, ``files`` Parquet under ``out_dir``.
 
     ``units`` is a Parquet path or a DuckDB relation with the columns path, commit,
     author_name, author_email, author_time and count; a relation needs ``con``, the
-    connection that made it. ``tie_break`` goes to ``metrics.summary``. Returns the paths.
+    connection that made it. ``tie_break`` goes to ``metrics.summary``. ``expert_rules`` are
+    (``share``, τ) or (``doa-avelino-2016``, None) pairs; DOA needs ``history``. Returns the paths.
     """
     if tie_break not in TIE_BREAKS:
         raise ValueError(f"tie_break must be one of {TIE_BREAKS}, not {tie_break!r}")
+    expert_rules = [_check_rule(r, t) for r, t in expert_rules]
+    if not expert_rules:
+        raise ValueError("expert_rules is empty")
+    if any(r == DOA_RULE for r, _ in expert_rules) and history is None:
+        raise ValueError(f"{DOA_RULE} needs the history table")
     keys = {"release": release, "attribution": attribution, "identity": identity.name,
             "affiliation": affiliation.name, "tie_break": tie_break}
     out_dir = Path(out_dir)
@@ -256,14 +283,22 @@ def measure(
         _write_holders(con, keys, paths["holders"])
         if files:
             _write_files(con, keys, paths["files"])
+        doa = None
+        if any(r == DOA_RULE for r, _ in expert_rules):
+            from kota.stages.history import doa_experts
+
+            doa = doa_experts(history, identity, affiliation, con=con)
         fh = _file_holders(con)
         rows = []
         for rule, subs in parts.items():
             for sub, files in subs.items():
                 for layer, exclude in LAYERS.items():
                     sel = {p: fh[layer][p] for p in files if p in fh[layer]}
-                    rows.append({**keys, "subsystem_rule": rule, "subsystem": sub, "layer": layer,
-                                 **summary(sel, exclude=exclude, tie_break=tie_break)})
+                    for expert_rule, tau in expert_rules:
+                        how = ({"experts": doa[layer], "expert_rule": DOA_RULE}
+                               if expert_rule == DOA_RULE else {"tau": tau})
+                        rows.append({**keys, "subsystem_rule": rule, "subsystem": sub, "layer": layer,
+                                     **summary(sel, exclude=exclude, tie_break=tie_break, **how)})
         _firm_rows(rows)
         _write_metrics(con, rows, paths["metrics"])
         for t in ("kota_person", "kota_org", "kota_fh", "kota_part", "kota_metrics"):

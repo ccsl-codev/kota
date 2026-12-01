@@ -6,7 +6,7 @@ import pytest
 
 from kota.adapters.base import INDEPENDENT, NON_FIRMS, PRE_GIT_IMPORT, UNKNOWN
 from kota.adapters.subsystem import TopDirAdapter
-from kota.metrics.core import summary
+from kota.metrics.core import fold_ratio, summary
 from kota.sources import ctp_dataset
 from kota.sources.ctp_dataset import DatasetFirm, DatasetPerson
 from kota.stages.measure import ALL, measure
@@ -349,3 +349,58 @@ def test_files_local_metrics(tmp_path):
     assert (files["a.c"]["commits"], files["a.c"]["units"], files["a.c"]["person_holders"]) == (3, 10, 3)
     assert (files["b.c"]["first_author_time"], files["b.c"]["last_author_time"]) == (t2, t2)
     assert files["b.c"]["commits"] == 1
+
+
+def test_default_rows_name_the_share_rule(run):
+    metrics = read(run[0]["metrics"])
+    assert {(m["expert_rule"], m["tau"]) for m in metrics} == {("share", 0.05)}
+
+
+def _history(tmp_path):
+    from kota.stages.history import write_history
+
+    alice, bob, carol, dan = (("Alice Example", "alice@corp.test"), ("Bob Sample", "bob@free.test"),
+                              ("Carol Person", "carol@other.test"), ("Dan Nobody", "dan@nowhere.test"))
+    rows = ([("net/core/a.c", *alice, 1), ("net/core/a.c", *bob, 0)]
+            + [("net/core/b.c", *carol, 1)] + [("net/core/b.c", *alice, 0)] * 9
+            + [("drivers/x/c.c", *dan, 1), ("README", *carol, 1)])
+    return write_history(rows, tmp_path / "history.parquet", memory_limit="256MB") and (
+        tmp_path / "history.parquet")
+
+
+def test_expert_rules_give_one_row_each(tmp_path):
+    units = write_units(tmp_path / "units.parquet")
+    rules = [("share", 0.05), ("share", 0.5), ("doa-avelino-2016", None)]
+    out = measure(units, release="v0.1", attribution="test-tokens", subsystems=[TopDirAdapter(1)],
+                  identity=FakeIdentity(), affiliation=FakeAffiliation(), out_dir=tmp_path / "out",
+                  memory_limit="256MB", files=False, expert_rules=rules, history=_history(tmp_path))
+    metrics = read(out["metrics"])
+    assert len(metrics) == 4 * 2 * 3
+    by = {(m["subsystem"], m["layer"], m["expert_rule"], m["tau"]): m for m in metrics}
+    for sub in (ALL, "net", "drivers", "(root)"):
+        for layer, exclude in (("person", frozenset()), ("firm", NON_FIRMS)):
+            paths = {p for p, *_ in UNITS if sub == ALL or p.split("/")[0] == sub
+                     or (sub == "(root)" and "/" not in p)}
+            for tau in (0.05, 0.5):
+                m = by[(sub, layer, "share", tau)]
+                assert m["truck_factor"] == summary(file_holders(layer, paths), tau=tau,
+                                                    exclude=exclude)["truck_factor"]
+    doa_all = by[(ALL, "person", "doa-avelino-2016", None)]
+    # a.c: p-a 4.33, p-b 3.23 < 3.293; b.c: p-a 4.55 (DL 9), p-c 3.82 (FA, AC 9) is 0.84 of it
+    assert doa_all["truck_factor"] == 2 == summary(
+        file_holders("person", {p for p, *_ in UNITS}), experts={
+            "net/core/a.c": {"p-a"}, "net/core/b.c": {"p-a", "p-c"}, "drivers/x/c.c": {"p-d"},
+            "README": {"p-c"}}, expert_rule="doa-avelino-2016")["truck_factor"]
+    firm = by[(ALL, "firm", "doa-avelino-2016", None)]
+    assert firm["fold_ratio"] == fold_ratio(doa_all["truck_factor"], firm["truck_factor"])
+
+
+def test_doa_needs_history_and_known_rules(tmp_path):
+    units = write_units(tmp_path / "units.parquet")
+    kw = dict(release="v0.1", attribution="t", subsystems=[TopDirAdapter(1)], identity=FakeIdentity(),
+              affiliation=FakeAffiliation(), out_dir=tmp_path / "out", memory_limit="256MB")
+    with pytest.raises(ValueError):
+        measure(units, expert_rules=[("doa-avelino-2016", None)], **kw)
+    for bad in ([("share", None)], [("share", 0)], [("doa-avelino-2016", 0.1)], [("x", 0.1)], []):
+        with pytest.raises(ValueError):
+            measure(units, expert_rules=bad, history=tmp_path / "none.parquet", **kw)

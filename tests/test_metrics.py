@@ -261,3 +261,34 @@ def test_fold_ratio_and_gdi():
     assert gdi(2, 8) == -2.0
     assert fold_ratio(3, 0) is None and gdi(3, 0) is None
     assert fold_ratio(0, 2) == 0.0 and gdi(0, 2) is None
+
+
+def test_tau_is_the_threshold():
+    from kota.metrics.core import EXPERT_THRESHOLD, SHARE_RULE
+    files = {"a.c": {"p1": 70, "p2": 20, "p3": 10}, "b.c": {"p2": 85, "p3": 15}}
+    assert file_experts(files, tau=0.2) == file_experts(files, 0.2) == {"a.c": {"p1", "p2"}, "b.c": {"p2"}}
+    assert truck_factor(files, tau=0.2) == truck_factor(files, 0.2)
+    assert summary(files, tau=0.3) == summary(files, 0.3)
+    s = summary(files)
+    assert list(s)[:2] == ["expert_rule", "tau"]
+    assert (s["expert_rule"], s["tau"]) == (SHARE_RULE, EXPERT_THRESHOLD)
+    assert summary(files, 0.9, tau=0.2)["tau"] == 0.2
+
+
+def test_experts_replace_the_share_rule():
+    files = {"a.c": {"p1": 90, "p2": 10}, "b.c": {"p1": 90, "p2": 10}, "c.c": {"p3": 5}}
+    experts = {"a.c": {"p2"}, "b.c": {"p2", "p4"}}
+    tf, removed = truck_factor(files, experts=experts)
+    assert (tf, removed) == (1, ["p2"])
+    s = summary(files, experts=experts, expert_rule="doa-avelino-2016")
+    assert (s["expert_rule"], s["tau"], s["files"], s["truck_factor"]) == ("doa-avelino-2016", None, 3, 1)
+    assert s["units"] == summary(files)["units"]
+    with pytest.raises(ValueError):
+        summary(files, experts=experts)
+
+
+def test_external_experts_drop_excluded_holders_and_unkept_files():
+    files = {"a.c": {"org-a": 5, "unknown": 5}, "b.c": {"unknown": 9}}
+    experts = {"a.c": {"org-a", "unknown"}, "b.c": {"unknown"}}
+    assert truck_factor(files, exclude=NON_FIRMS, experts=experts) == (1, ["org-a"])
+    assert summary(files, exclude=NON_FIRMS, experts=experts, expert_rule="x")["files"] == 1

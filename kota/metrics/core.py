@@ -4,6 +4,10 @@ A holder is a person id (person layer) or an organization id (firm layer). For t
 layer pass ``exclude=NON_FIRMS``: excluded holders are dropped before every computation.
 
 Ported from msr-code ``ctf/metrics.py`` and ``ctf/lorenz.py``; ties break by holder id.
+
+Expert rules: ``share`` (the default) makes a holder an expert of a file when it holds >= τ of
+the file's kept units; τ is the ``tau`` argument, with ``threshold`` as its older name. Another
+rule (``kota.metrics.doa``) passes its experts per file as ``experts``.
 """
 
 from __future__ import annotations
@@ -17,6 +21,7 @@ from kota.metrics.owners import owner_counts
 FileHolders = Mapping[str, Mapping[str, int]]
 
 EXPERT_THRESHOLD = 0.05
+SHARE_RULE = "share"
 ORPHAN_SHARE = 0.5
 ELEPHANT_SHARE = 0.5
 TIE_BREAKS = ("units", "id")
@@ -31,6 +36,14 @@ def holder_units(file_holders: FileHolders, exclude: Iterable[str] = frozenset()
             if h not in exclude:
                 totals[h] += c
     return totals
+
+
+def _tau(threshold: float, tau: float | None) -> float:
+    return threshold if tau is None else tau
+
+
+def _kept_files(file_holders: FileHolders, exclude: frozenset) -> list[str]:
+    return [f for f, hc in file_holders.items() if sum(c for h, c in hc.items() if h not in exclude)]
 
 
 def _tie_key(file_holders: FileHolders, exclude: frozenset, tie_break: str) -> Callable[[str], tuple]:
@@ -49,13 +62,18 @@ def file_experts(
     exclude: Iterable[str] = frozenset(),
     fallback_largest: bool = True,
     tie_break: str = "units",
+    *,
+    tau: float | None = None,
 ) -> dict[str, set[str]]:
-    """Experts of each file: holders with >= ``threshold`` of the file's non-excluded units.
+    """Experts of each file: holders with >= τ of the file's non-excluded units.
+
+    ``tau`` is τ; ``threshold`` is the same value under its older name, used when ``tau`` is None.
 
     A file with no non-excluded unit is left out. When nobody reaches the threshold, the
     largest holder is the expert if ``fallback_largest``; otherwise the file has no expert.
     A tie for the largest holder breaks by ``tie_break``.
     """
+    threshold = _tau(threshold, tau)
     exclude = frozenset(exclude)
     tie = _tie_key(file_holders, exclude, tie_break)
     experts = {}
@@ -78,6 +96,9 @@ def truck_factor(
     orphan_share: float = ORPHAN_SHARE,
     fallback_largest: bool = True,
     tie_break: str = "units",
+    *,
+    tau: float | None = None,
+    experts: Mapping[str, Iterable[str]] | None = None,
 ) -> tuple[int, list[str]]:
     """Greedy file truck factor and the removed holders, in removal order.
 
@@ -88,10 +109,16 @@ def truck_factor(
     Ties break by ``tie_break``: ``units`` (the default) prefers the holder with more units
     over all the files, then the id, so the result does not depend on the pseudonym key;
     ``id`` is the rule of the old ctf code.
+
+    ``experts`` replaces the share rule: the experts of each file with kept units, without the
+    excluded holders; a file it leaves out has no expert. ``fallback_largest`` and τ do not apply.
     """
     exclude = frozenset(exclude)
     tie = _tie_key(file_holders, exclude, tie_break)
-    experts = file_experts(file_holders, threshold, exclude, fallback_largest, tie_break)
+    if experts is None:
+        experts = file_experts(file_holders, threshold, exclude, fallback_largest, tie_break, tau=tau)
+    else:
+        experts = {f: set(experts.get(f, ())) - exclude for f in _kept_files(file_holders, exclude)}
     n_files = len(experts)
     if n_files == 0:
         return 0, []
@@ -103,7 +130,7 @@ def truck_factor(
             holder_files[h].add(f)
         if len(s) == 1:
             sole[next(iter(s))].add(f)
-    candidates = {h for hc in file_holders.values() for h in hc} - exclude
+    candidates = ({h for hc in file_holders.values() for h in hc} | set(holder_files)) - exclude
     orphaned = {f for f, s in alive.items() if not s}
     removed: list[str] = []
     while candidates and len(orphaned) <= orphan_share * n_files:
@@ -206,24 +233,38 @@ def summary(
     exclude: Iterable[str] = frozenset(),
     fallback_largest: bool = True,
     tie_break: str = "units",
+    *,
+    tau: float | None = None,
+    experts: Mapping[str, Iterable[str]] | None = None,
+    expert_rule: str | None = None,
 ) -> dict:
     """All metrics of one subsystem at one layer.
+
+    ``expert_rule`` and ``tau`` open the row: ``share`` and τ, or, with ``experts`` (see
+    ``truck_factor``), the name of that rule, which is then required, and a null τ.
 
     ``units``/``holders`` equal ``units_kept``/``holders_kept``; ``coverage`` is
     ``units_kept / units_all``. ``elephant_factor`` is the fewest holders with >= 50% of the
     kept units. ``major_owners``/``minor_owners`` and their densities follow Pilone &
     Meirelles (strict > 50%, ``owners.owner_counts``) with ``units_kept`` as the denominator.
     """
+    if experts is not None and not expert_rule:
+        raise ValueError("experts need the name of their expert_rule")
+    threshold = _tau(threshold, tau)
     exclude = frozenset(exclude)
     totals_all = holder_units(file_holders)
     totals = holder_units(file_holders, exclude)
     tf, removed = truck_factor(file_holders, threshold, exclude, orphan_share, fallback_largest,
-                               tie_break)
+                               tie_break, experts=experts)
+    n_files = (len(file_experts(file_holders, threshold, exclude, fallback_largest, tie_break))
+               if experts is None else len(_kept_files(file_holders, exclude)))
     lx, ly = lorenz_curve(totals)
     units_all, units_kept = sum(totals_all.values()), sum(totals.values())
     holders_kept = sum(1 for v in totals.values() if v > 0)
     return {
-        "files": len(file_experts(file_holders, threshold, exclude, fallback_largest, tie_break)),
+        "expert_rule": SHARE_RULE if experts is None else expert_rule,
+        "tau": float(threshold) if experts is None else None,
+        "files": n_files,
         "units": units_kept,
         "holders": holders_kept,
         "units_all": units_all,
