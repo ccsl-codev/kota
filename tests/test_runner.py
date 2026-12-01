@@ -502,3 +502,53 @@ def test_cli_rejects_a_bad_config(tmp_path, capsys):
     assert cli.main(["run", "--tag", "v7.3", "--config", str(tmp_path / "c.json"),
                      "--work-root", str(tmp_path)]) == 1
     assert "tie_break" in capsys.readouterr().err
+
+
+def pilone_config(env, **over):
+    cfg = json.loads(json.dumps(env["config"]))
+    cfg.update(attributions=["git-blame-lines-c100", "git-blame-lines-plain"],
+               identities=["cregit-unify", "pilone-alias-2026"], affiliations=["orgdb-4.9"], **over)
+    return cfg
+
+
+def test_pilone_alias_pairs_only_with_plain_units_and_their_rule(env, caplog):
+    import logging
+
+    cfg = pilone_config(env)
+    with caplog.at_level(logging.WARNING, logger="kota.runner"):
+        names = [s.name for s in env["make"](cfg=cfg).steps()]
+        assert "measure.git-blame-lines-plain.pilone-alias-2026.orgdb-4.9" in names
+        assert "measure.git-blame-lines-c100.pilone-alias-2026.orgdb-4.9" not in names
+        assert "measure.git-blame-lines-c100.cregit-unify.orgdb-4.9" in names
+        assert any(m.startswith("SKIP measure.git-blame-lines-c100.pilone-alias-2026: it needs "
+                                "git-blame-lines-plain units") for m in caplog.messages)
+        while (res := env["make"](cfg=cfg).run()).status == "started":
+            pass
+    assert res.status == "complete"
+    assert any(m.startswith("SKIP subsystem rules maintainers-list, maintainers-section, top-dir-2 "
+                            "for pilone-alias-2026") for m in caplog.messages)
+    out = run_dir(env) / "measure" / "git-blame-lines-plain" / "pilone-alias-2026" / "orgdb-4.9"
+    rows = [r for p in sorted(out.glob("*.parquet")) for r in read(p)]
+    assert rows and {r["identity"] for r in rows if "identity" in r} == {"pilone-alias-2026"}
+    assert {r["subsystem_rule"] for r in rows if "subsystem_rule" in r} == {"pilone-meirelles-2026"}
+    other = run_dir(env) / "measure" / "git-blame-lines-plain" / "cregit-unify" / "orgdb-4.9"
+    rules = {r["subsystem_rule"] for p in other.glob("*.parquet") for r in read(p) if "subsystem_rule" in r}
+    assert "maintainers-list" in rules
+    assert env["system"].launched == []
+
+
+def test_pilone_alias_without_their_rule_is_skipped(env, caplog):
+    import logging
+
+    cfg = pilone_config(env, subsystem_rules=["top-dir-2"])
+    with caplog.at_level(logging.WARNING, logger="kota.runner"):
+        names = [s.name for s in env["make"](cfg=cfg).steps()]
+    assert not [n for n in names if "pilone-alias-2026" in n]
+    assert "SKIP measure.git-blame-lines-plain.pilone-alias-2026: it needs the pilone-meirelles-2026 " \
+           "subsystem rule" in caplog.messages
+
+
+def test_pilone_alias_is_a_known_identity_but_not_a_default(tmp_path):
+    (tmp_path / "c.json").write_text(json.dumps({"identities": ["pilone-alias-2026"]}))
+    assert runner.load_config(tmp_path / "c.json")["identities"] == ["pilone-alias-2026"]
+    assert runner.load_config()["identities"] == ["cregit-unify"]

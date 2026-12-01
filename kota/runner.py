@@ -9,6 +9,10 @@ and never blocks the next one.
 Layout under ``runs/<tag>/``: ``tokens/`` (the ctp run), ``blame/<preset>/`` (line parts),
 ``units/<attribution>.parquet``, ``measure/<attribution>/<identity>/<affiliation>/``,
 ``cost/``, ``steps/`` and the published ``tables/``.
+
+The identity ``pilone-alias-2026`` is measured only on ``git-blame-lines-plain`` units, whose
+blame identities it is built from, and only with the ``pilone-meirelles-2026`` rule; other
+pairings are skipped and logged as ``SKIP ...``.
 """
 
 from __future__ import annotations
@@ -18,6 +22,7 @@ import dataclasses
 import fcntl
 import hashlib
 import json
+import logging
 import os
 import subprocess
 import sys
@@ -36,9 +41,14 @@ WORK_ROOT = tok.WORK_ROOT
 KOTA_REPO = Path(__file__).resolve().parents[1]
 TOKENS = "cregit-tokens"
 BLAME_PREFIX = "git-blame-lines-"
-IDENTITIES = ("cregit-unify",)
+PILONE_IDENTITY = "pilone-alias-2026"
+PILONE_ATTRIBUTION = "git-blame-lines-plain"
+PILONE_RULE = "pilone-meirelles-2026"
+IDENTITIES = ("cregit-unify", PILONE_IDENTITY)
 AFFILIATIONS = ("orgdb-4.9", "orgdb-4.9-parent")
 KEY_CHECK = "kota-runner/key-check"
+
+log = logging.getLogger("kota.runner")
 
 DEFAULT_CONFIG: dict = {
     "attributions": [TOKENS, "git-blame-lines-c100", "git-blame-lines-plain"],
@@ -353,11 +363,31 @@ class Runner:
                         Step(f"units.{attr}", "units", attribution=attr, preset=preset)]
         for attr in cfg["attributions"]:
             for ident in cfg["identities"]:
+                if ident == PILONE_IDENTITY and not self._pilone_pairs(attr):
+                    continue
                 for aff in cfg["affiliations"]:
                     out.append(Step(f"measure.{attr}.{ident}.{aff}", "measure", attribution=attr,
                                     identity=ident, affiliation=aff))
         out.append(Step("publish", "publish"))
         return out
+
+    def _pilone_pairs(self, attr: str) -> bool:
+        if attr != PILONE_ATTRIBUTION:
+            reason = f"measure.{attr}.{PILONE_IDENTITY}: it needs {PILONE_ATTRIBUTION} units"
+        elif PILONE_RULE not in self.config["subsystem_rules"]:
+            reason = f"measure.{attr}.{PILONE_IDENTITY}: it needs the {PILONE_RULE} subsystem rule"
+        else:
+            return True
+        logged = self._cache.setdefault("skips", set())
+        if reason not in logged:
+            logged.add(reason)
+            log.warning("SKIP %s", reason)
+        return False
+
+    def _rules(self, identity: str | None) -> list[str]:
+        if identity == PILONE_IDENTITY:
+            return [PILONE_RULE]
+        return list(self.config["subsystem_rules"])
 
     def _marker_path(self, name: str) -> Path:
         return self.dir / "steps" / f"{name}.json"
@@ -407,7 +437,7 @@ class Runner:
             if sha is None:
                 return None
             return {"units": sha, "commit": self.commit, "release": self.tag,
-                    "attribution": step.attribution, "rules": self.config["subsystem_rules"],
+                    "attribution": step.attribution, "rules": self._rules(step.identity),
                     "maintainers": self._maintainers_blob(), "identity": step.identity,
                     "affiliation": step.affiliation, "tie_break": self.config["tie_break"],
                     "key": self._key_check(), "orgdb": self._orgdb_digest(),
@@ -618,6 +648,14 @@ class Runner:
                 else make_subsystem_adapter(r) for r in self.config["subsystem_rules"]]
         return self._cache["subsystems"]
 
+    def _subsystems_for(self, identity: str) -> list:
+        rules = self._rules(identity)
+        if rules != self.config["subsystem_rules"]:
+            skipped = [r for r in self.config["subsystem_rules"] if r not in rules]
+            log.warning("SKIP subsystem rules %s for %s: it pairs only with %s",
+                        ", ".join(skipped), identity, ", ".join(rules))
+        return [a for a in self._subsystems() if a.name in rules]
+
     def _history_pairs(self) -> set[tuple[str, str]]:
         pairs: set[tuple[str, str]] = set()
         proc = subprocess.Popen(["git", "--git-dir", str(self.mirror), "log", "--no-mailmap",
@@ -632,6 +670,8 @@ class Runner:
         return pairs
 
     def _identity(self, name: str):
+        if name == PILONE_IDENTITY:
+            return self._pilone_identity()
         if name not in self._cache:
             from kota.adapters.identity import CregitUnify
             from kota.sources import ctp_dataset
@@ -641,6 +681,21 @@ class Runner:
                 pairs |= set(ctp_dataset.identity_pairs(self._dataset(), memory_limit=self.config["memory_limit"]))
             self._cache[name] = CregitUnify(pairs, secret=self.secret)
         return self._cache[name]
+
+    def _pilone_identity(self):
+        if PILONE_IDENTITY not in self._cache:
+            from kota.adapters.identity import PiloneAlias2026
+
+            def rows():
+                with duckdb.connect() as con:
+                    con.execute(f"SET memory_limit={_lit(self.config['memory_limit'])}")
+                    cur = con.execute(f"""SELECT path, coalesce(author_name, ''), coalesce(author_email, ''),
+                                          "count" FROM read_parquet({_lit(self._units_path(PILONE_ATTRIBUTION))})""")
+                    while batch := cur.fetchmany(100_000):
+                        yield from batch
+
+            self._cache[PILONE_IDENTITY] = PiloneAlias2026(rows(), secret=self.secret)
+        return self._cache[PILONE_IDENTITY]
 
     def _affiliation(self, name: str):
         if name not in self._cache:
@@ -662,7 +717,7 @@ class Runner:
         inputs = self.inputs(step)
         with cost.measure(self.dir / "cost", self.tag, step.name, settings, out_dir=out):
             paths = measure(self._units_path(step.attribution), release=self.tag,
-                            attribution=step.attribution, subsystems=self._subsystems(),
+                            attribution=step.attribution, subsystems=self._subsystems_for(step.identity),
                             identity=self._identity(step.identity),
                             affiliation=self._affiliation(step.affiliation), out_dir=out,
                             memory_limit=self.config["memory_limit"], tie_break=self.config["tie_break"])
