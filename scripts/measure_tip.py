@@ -75,8 +75,9 @@ def headline(metrics: Path) -> dict[str, dict]:
         if r["layer"] == "person":
             v.update(person_tf=r["truck_factor"], pony_factor=r["pony_factor"])
         else:
+            lr = r.get("log2_ratio", r.get("gdi"))
             v.update(firm_tf=r["truck_factor"], elephant_factor=r["elephant_factor"],
-                     firm_coverage=round(r["coverage"], 4), gdi=r["gdi"] and round(r["gdi"], 3))
+                     firm_coverage=round(r["coverage"], 4), log2_ratio=lr and round(lr, 3))
     return out
 
 

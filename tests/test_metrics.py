@@ -251,16 +251,25 @@ def test_summary_owners_use_the_kept_units():
         0, 0, None, None)
 
 
-def test_fold_ratio_and_gdi():
+def test_tf_ratio_and_log2_ratio():
     import math
 
-    from kota.metrics.core import fold_ratio, gdi
-    assert fold_ratio(654, 15) == pytest.approx(43.6)
-    assert gdi(654, 15) == pytest.approx(math.log2(43.6))
-    assert gdi(4, 4) == 0.0
-    assert gdi(2, 8) == -2.0
-    assert fold_ratio(3, 0) is None and gdi(3, 0) is None
-    assert fold_ratio(0, 2) == 0.0 and gdi(0, 2) is None
+    from kota.metrics.core import log2_ratio, tf_ratio
+    assert tf_ratio(654, 15) == pytest.approx(43.6)
+    assert log2_ratio(654, 15) == pytest.approx(math.log2(43.6))
+    assert log2_ratio(4, 4) == 0.0
+    assert log2_ratio(2, 8) == -2.0
+    assert tf_ratio(3, 0) is None and log2_ratio(3, 0) is None
+    assert tf_ratio(0, 2) == 0.0 and log2_ratio(0, 2) is None
+
+
+def test_fold_ratio_and_gdi_are_deprecated_aliases():
+    from kota.metrics.core import fold_ratio, gdi, log2_ratio, tf_ratio
+    for p, f in ((654, 15), (2, 8), (3, 0), (0, 2)):
+        with pytest.deprecated_call():
+            assert fold_ratio(p, f) == tf_ratio(p, f)
+        with pytest.deprecated_call():
+            assert gdi(p, f) == log2_ratio(p, f)
 
 
 def test_tau_is_the_threshold():

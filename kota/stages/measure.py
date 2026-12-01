@@ -12,8 +12,11 @@ tie-break rule. No output holds a name or an e-mail.
 Metrics: ``elephant_factor`` (fewest holders with >= 50% of the kept units) is on every row;
 ``pony_factor`` repeats it on the person rows and is null on the firm rows. ``major_owners``
 is the strict > 50% count of Pilone & Meirelles, so it can exceed ``pony_factor`` by one on an
-exact half. ``fold_ratio`` (person-TF / firm-TF of the same rule and subsystem) and ``gdi``
-(its log2) are on the firm rows only.
+exact half. ``tf_ratio`` (the ratio person-TF / firm-TF of the same rule and subsystem) and
+``log2_ratio`` (its log2) are on the firm rows only. A subsystem is reversed when firm-TF is
+above person-TF (``tf_ratio`` < 1, ``log2_ratio`` < 0). Deprecated: ``fold_ratio`` and ``gdi``
+repeat ``tf_ratio`` and ``log2_ratio`` with the same values, for readers of older tables; they
+go away in the next version.
 
 Expert rules: every metrics row opens its metrics with ``expert_rule`` and ``tau``.
 ``expert_rules`` lists the (rule, τ) pairs to measure; the default is the share rule at
@@ -39,7 +42,7 @@ from pathlib import Path
 import duckdb
 
 from kota.adapters.base import NON_FIRMS, AffiliationAdapter, IdentityAdapter, SubsystemAdapter
-from kota.metrics.core import EXPERT_THRESHOLD, SHARE_RULE, TIE_BREAKS, fold_ratio, gdi, summary
+from kota.metrics.core import EXPERT_THRESHOLD, SHARE_RULE, TIE_BREAKS, log2_ratio, summary, tf_ratio
 from kota.metrics.doa import DOA_RULE
 
 ALL = "(all)"
@@ -49,7 +52,8 @@ KEYS = ("release", "attribution", "identity", "affiliation", "tie_break", "subsy
 _VIEW = "kota_units"
 _BATCH = 200_000
 EXPERT_RULES = ((SHARE_RULE, EXPERT_THRESHOLD),)
-_TYPES = {"expert_rule": "VARCHAR", "tau": "DOUBLE", "pony_factor": "BIGINT", "fold_ratio": "DOUBLE", "gdi": "DOUBLE",
+_TYPES = {"expert_rule": "VARCHAR", "tau": "DOUBLE", "pony_factor": "BIGINT", "tf_ratio": "DOUBLE",
+          "log2_ratio": "DOUBLE", "fold_ratio": "DOUBLE", "gdi": "DOUBLE",
           "major_density": "DOUBLE", "minor_density": "DOUBLE"}
 
 
@@ -215,8 +219,10 @@ def _firm_rows(rows: list[dict]) -> None:
         person = r["layer"] == "person"
         p = person_tf[_row_key(r)]
         r["pony_factor"] = r["elephant_factor"] if person else None
-        r["fold_ratio"] = None if person else fold_ratio(p, r["truck_factor"])
-        r["gdi"] = None if person else gdi(p, r["truck_factor"])
+        r["tf_ratio"] = None if person else tf_ratio(p, r["truck_factor"])
+        r["log2_ratio"] = None if person else log2_ratio(p, r["truck_factor"])
+        r["fold_ratio"] = r["tf_ratio"]
+        r["gdi"] = r["log2_ratio"]
 
 
 def _check_rule(rule: str, tau: float | None) -> tuple[str, float | None]:

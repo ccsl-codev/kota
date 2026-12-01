@@ -13,6 +13,7 @@ rule (``kota.metrics.doa``) passes its experts per file as ``experts``.
 from __future__ import annotations
 
 import math
+import warnings
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Mapping
 
@@ -214,15 +215,30 @@ def lorenz_curve(
     return x, y
 
 
-def fold_ratio(person_tf: int, firm_tf: int) -> float | None:
-    """person-TF / firm-TF; None when firm-TF is 0."""
+def tf_ratio(person_tf: int, firm_tf: int) -> float | None:
+    """The ratio person-TF / firm-TF; None when firm-TF is 0.
+
+    A subsystem is reversed when firm-TF is above person-TF, that is when the ratio is below 1.
+    """
     return person_tf / firm_tf if firm_tf else None
 
 
-def gdi(person_tf: int, firm_tf: int) -> float | None:
-    """log2 of the fold ratio; None when the ratio is None or 0."""
-    r = fold_ratio(person_tf, firm_tf)
+def log2_ratio(person_tf: int, firm_tf: int) -> float | None:
+    """log2(person-TF / firm-TF); None when the ratio is None or 0. Negative when reversed."""
+    r = tf_ratio(person_tf, firm_tf)
     return math.log2(r) if r else None
+
+
+def fold_ratio(person_tf: int, firm_tf: int) -> float | None:
+    """Deprecated alias of ``tf_ratio``; to be removed in the next version."""
+    warnings.warn("fold_ratio() is deprecated; use tf_ratio()", DeprecationWarning, stacklevel=2)
+    return tf_ratio(person_tf, firm_tf)
+
+
+def gdi(person_tf: int, firm_tf: int) -> float | None:
+    """Deprecated alias of ``log2_ratio``; to be removed in the next version."""
+    warnings.warn("gdi() is deprecated; use log2_ratio()", DeprecationWarning, stacklevel=2)
+    return log2_ratio(person_tf, firm_tf)
 
 
 def summary(

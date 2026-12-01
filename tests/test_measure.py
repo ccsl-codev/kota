@@ -6,7 +6,7 @@ import pytest
 
 from kota.adapters.base import INDEPENDENT, NON_FIRMS, PRE_GIT_IMPORT, UNKNOWN
 from kota.adapters.subsystem import TopDirAdapter
-from kota.metrics.core import fold_ratio, summary
+from kota.metrics.core import summary, tf_ratio
 from kota.sources import ctp_dataset
 from kota.sources.ctp_dataset import DatasetFirm, DatasetPerson
 from kota.stages.measure import ALL, measure
@@ -100,7 +100,7 @@ def test_outputs_have_the_columns(run):
             "subsystem", "layer"]
     assert list(holders[0]) == keys + ["holder", "units", "share", "share_firm"]
     assert list(metrics[0]) == keys + list(summary({"f": {"h": 1}})) + [
-        "pony_factor", "fold_ratio", "gdi"]
+        "pony_factor", "tf_ratio", "log2_ratio", "fold_ratio", "gdi"]
     assert list(files[0]) == keys[:6] + [
         "path", "subsystems", "units", "person_holders", "person_top_share", "firm_units",
         "firm_holders", "firm_top_share", "first_author_time", "last_author_time", "commits"]
@@ -297,23 +297,29 @@ def test_pony_factor_is_the_person_elephant_factor(run):
             assert m["pony_factor"] is None
 
 
-def test_fold_ratio_and_gdi_on_firm_rows(run):
+def test_tf_ratio_and_log2_ratio_on_firm_rows(run):
     import math
     metrics = read(run[0]["metrics"])
     tf = {(m["subsystem_rule"], m["subsystem"], m["layer"]): m["truck_factor"] for m in metrics}
     checked = 0
     for m in metrics:
         if m["layer"] == "person":
-            assert m["fold_ratio"] is None and m["gdi"] is None
+            assert m["tf_ratio"] is None and m["log2_ratio"] is None
             continue
         p, f = tf[(m["subsystem_rule"], m["subsystem"], "person")], m["truck_factor"]
         if f:
             checked += 1
-            assert m["fold_ratio"] == pytest.approx(p / f)
-            assert m["gdi"] == pytest.approx(math.log2(p / f))
+            assert m["tf_ratio"] == pytest.approx(p / f)
+            assert m["log2_ratio"] == pytest.approx(math.log2(p / f))
         else:
-            assert m["fold_ratio"] is None and m["gdi"] is None
+            assert m["tf_ratio"] is None and m["log2_ratio"] is None
     assert checked
+
+
+def test_deprecated_columns_repeat_the_new_ones(run):
+    for m in read(run[0]["metrics"]):
+        assert m["fold_ratio"] == m["tf_ratio"]
+        assert m["gdi"] == m["log2_ratio"]
 
 
 def test_files_table(run):
@@ -392,7 +398,7 @@ def test_expert_rules_give_one_row_each(tmp_path):
             "net/core/a.c": {"p-a"}, "net/core/b.c": {"p-a", "p-c"}, "drivers/x/c.c": {"p-d"},
             "README": {"p-c"}}, expert_rule="doa-avelino-2016")["truck_factor"]
     firm = by[(ALL, "firm", "doa-avelino-2016", None)]
-    assert firm["fold_ratio"] == fold_ratio(doa_all["truck_factor"], firm["truck_factor"])
+    assert firm["tf_ratio"] == tf_ratio(doa_all["truck_factor"], firm["truck_factor"])
 
 
 def test_doa_needs_history_and_known_rules(tmp_path):
