@@ -1,0 +1,217 @@
+"""The explorer builder: bundle schema, no person ids, page size."""
+
+from __future__ import annotations
+
+import base64
+import gzip
+import json
+import math
+import re
+from pathlib import Path
+
+import duckdb
+import pytest
+
+from kota.site import build as site
+from kota.site import content
+
+KEYS = {"release": "vt", "attribution": "cregit-tokens", "identity": "cregit-unify", "tie_break": "units"}
+PERSONS = [f"{i:016x}" for i in range(0xA11CE00000000000, 0xA11CE00000000000 + 40)]
+FIRMS = ["acme", "globex", "initech"]
+REAL_RUN = Path.home() / "Projects" / "kota-work" / "runs" / "v7.3"
+REAL_PAGE = Path.home() / "Projects" / "kota-work" / "site" / "kota-explorer-v7.3.html"
+
+
+def _write(path: Path, rows: list[dict]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    cols = list(rows[0])
+    with duckdb.connect() as con:
+        con.execute("CREATE TABLE t AS SELECT * FROM (SELECT " + ", ".join(
+            f"unnest(?::{_type(rows, c)}[]) AS \"{c}\"" for c in cols) + ")", [[r[c] for r in rows] for c in cols])
+        con.execute(f"COPY t TO '{path}' (FORMAT parquet)")
+
+
+def _type(rows, c):
+    v = next((r[c] for r in rows if r[c] is not None), "")
+    return {bool: "BOOLEAN", int: "BIGINT", float: "DOUBLE"}.get(type(v), "VARCHAR")
+
+
+def _holders(sub: str, n_persons: int, scale: int):
+    persons = [(p, scale * (n_persons - i)) for i, p in enumerate(PERSONS[:n_persons])]
+    total = sum(u for _, u in persons)
+    firms = {"acme": total // 2, "globex": total // 4, "initech": total // 8}
+    firms["independent"] = total - sum(firms.values())
+    kept = sum(v for k, v in firms.items() if k in FIRMS)
+    return persons, firms, total, kept
+
+
+def make_run(root: Path, *, leak_name: str | None = None, orgs: bool = True) -> Path:
+    run = root / "vt"
+    subs = {"(all)": (40, 1000), "net": (30, 900), "sound": (12, 50), leak_name or "tiny": (3, 10)}
+    metrics, holders, files = [], [], []
+    for aff in ("orgdb-4.9", "orgdb-4.9-parent"):
+        for rule in ("maintainers-list", "maintainers-section"):
+            for sub, (n, scale) in subs.items():
+                persons, firms, total, kept = _holders(sub, n, scale)
+                base = {**KEYS, "affiliation": aff, "subsystem_rule": rule, "subsystem": sub,
+                        "expert_rule": "share", "tau": 0.05, "files": 10, "units_all": total}
+                metrics.append({**base, "layer": "person", "units_kept": total, "holders_kept": n,
+                                "coverage": 1.0, "truck_factor": 2, "elephant_factor": 3, "hhi": 0.1,
+                                "gini": 0.5, "effective_holders": 10.0, "major_owners": 3})
+                metrics.append({**base, "layer": "firm", "units_kept": kept, "holders_kept": 3,
+                                "coverage": kept / total, "truck_factor": 4 if sub == "net" else 1,
+                                "elephant_factor": 1, "hhi": 0.4, "gini": 0.3,
+                                "effective_holders": 2.5, "major_owners": 1})
+                hk = {k: base[k] for k in ("release", "attribution", "identity", "tie_break", "subsystem_rule", "subsystem")}
+                for p, u in persons:
+                    holders.append({**hk, "affiliation": aff, "layer": "person", "holder": p, "units": u,
+                                    "share": u / total, "share_firm": None})
+                for f, u in firms.items():
+                    holders.append({**hk, "affiliation": aff, "layer": "firm", "holder": f, "units": u,
+                                    "share": u / total, "share_firm": u / kept if f in FIRMS else None})
+    _write(run / "tables" / "metrics.parquet", metrics)
+    _write(run / "tables" / "holders.parquet", holders)
+    for path, lst, sec in (("net/a.c", "netdev@x", "NET CORE"), ("net/b.c", "netdev@x", "NET DRIVERS"),
+                           ("sound/c.c", "alsa@x", "SOUND")):
+        for rule, s in (("maintainers-list", lst), ("maintainers-section", sec)):
+            files.append({**{k: KEYS[k] for k in ("release", "attribution", "identity")}, "affiliation": "orgdb-4.9",
+                          "subsystem_rule": rule, "path": path, "subsystems": s, "units": 100})
+    _write(run / "tables" / "files_flat.parquet", files)
+    with duckdb.connect() as con:
+        con.execute(f"COPY (SELECT * EXCLUDE (subsystems), [subsystems] AS subsystems FROM "
+                    f"'{run / 'tables' / 'files_flat.parquet'}') TO '{run / 'tables' / 'files.parquet'}' (FORMAT parquet)")
+    (run / "tables" / "files_flat.parquet").unlink()
+    sweep = []
+    for m in metrics:
+        for er, tau in (("share", 0.05), ("share", 0.5), ("doa-avelino-2016", None)):
+            sweep.append({**m, "expert_rule": er, "tau": tau,
+                          "truck_factor": m["truck_factor"] + (1 if er != "share" else 0)})
+    _write(run / "sweep" / "metrics.parquet", sweep)
+    _write(run / "tables" / "tree-cregit-tokens.cregit-unify.orgdb-4.9.parquet", [
+        {**{k: KEYS[k] for k in ("release", "attribution", "identity")}, "affiliation": "orgdb-4.9", "node": n,
+         "depth": d, "parent": p, "units": u, "person_holders": 5, "firm_holders": 2, "person_pf": 2, "firm_pf": 1,
+         "firm_pf_class": "Hoarded", "person_pf_class": "Transitioning", "firm_coverage": 0.7, "top_firm": "acme",
+         "top_firm_share": 0.6}
+        for n, d, p, u in (("/", 0, None, 100), ("net", 1, "/", 70), ("sound", 1, "/", 30), ("net/core", 2, "net", 40))])
+    if orgs:
+        k4 = {**{k: KEYS[k] for k in ("release", "attribution", "identity")}, "affiliation": "orgdb-4.9"}
+        d = run / "orgs" / "orgdb-4.9"
+        _write(d / "org_summary.parquet", [{**k4, "org_id": f, "name": f.title(), "kind": "company", "is_firm": True,
+                                            "tokens": 10 * i, "share": 0.1, "share_firm": 0.2, "persons": 3, "files": 4,
+                                            "rank": i, "rank_firm": i, "doa_files": 1, "in_firm_tf": True,
+                                            "firm_tf_order": i} for i, f in enumerate(FIRMS, 1)])
+        _write(d / "org_subsystems.parquet", [{**k4, "org_id": "acme", "subsystem_rule": "maintainers-list",
+                                               "subsystem": "net", "is_firm": True, "tokens": 5, "share": 0.1,
+                                               "share_firm": 0.2, "rank": 1, "rank_firm": 1, "persons": 2}])
+        _write(d / "org_activity.parquet", [{**k4, "org_id": "acme", "month": "2020-01-01", "commits": 3, "files": 2,
+                                             "persons": 1}])
+        _write(d / "org_recent.parquet", [{**k4, "org_id": "acme", "dimension": "top-dir-2", "area": "net/core",
+                                           "commits": 3, "files": 2}])
+    return run
+
+
+def decode(html: str) -> dict:
+    b64 = re.search(r'id="kota-bundle">([^<]+)<', html).group(1)
+    return json.loads(gzip.decompress(base64.b64decode(b64)))
+
+
+@pytest.fixture
+def built(tmp_path):
+    make_run(tmp_path / "runs")
+    out = tmp_path / "site" / "x.html"
+    info = site.build(["vt"], out, [tmp_path / "runs"], mirror=None)
+    return out, info
+
+
+def test_bundle_schema(built):
+    out, info = built
+    b = decode(out.read_text())
+    assert b["schema"] == site.SCHEMA
+    assert {"built", "builder", "releases", "text"} <= set(b)
+    rel = b["releases"][0]
+    assert rel["tag"] == "vt"
+    for key in ("meta", "combos", "rules", "subsystems", "person_curves", "firm_curves", "firm_names",
+                "top_firms", "expert_sweep", "expert_kernel", "tree", "community_map", "orgs"):
+        assert key in rel
+    assert rel["meta"]["sources"]["label"] == "published tables"
+    assert rel["meta"]["default_expert"] == {"rule": "share", "tau": 0.05}
+    t = rel["subsystems"]["cregit-tokens|cregit-unify|orgdb-4.9|maintainers-list"]
+    lengths = {len(v) for v in t.values()}
+    assert len(lengths) == 1
+    i = t["name"].index("net")
+    assert (t["p_tf"][i], t["f_tf"][i], t["reversed"][i]) == (2, 4, True)
+    assert t["ratio"][i] == 0.5 and math.isclose(t["log2_ratio"][i], -1.0)
+    assert math.isclose(t["f_cr1"][i], 4 / 7, rel_tol=1e-4)
+    sw = rel["expert_sweep"]["cregit-tokens|cregit-unify|orgdb-4.9|maintainers-list"]
+    assert sw["experts"] == ["share 0.05", "share 0.5", "doa-avelino-2016"]
+    assert sw["p_tf"][2][i] == 3
+    assert rel["community_map"]["netdev@x"][0][0] in {"NET CORE", "NET DRIVERS"}
+    assert rel["orgs"]["tables"]["cregit-tokens|cregit-unify|orgdb-4.9"]["org_summary"]["name"][0] == "Acme"
+    assert [x["n"] for x in b["text"]["limitations"]] == list(range(1, 15))
+
+
+def test_curves_are_log_spaced(built):
+    out, _ = built
+    rel = decode(out.read_text())["releases"][0]
+    c = rel["person_curves"]["cregit-tokens|cregit-unify|maintainers-list"]["(all)"]
+    assert c["k"][:10] == list(range(1, 11)) and c["k"][-1] == c["n"] == 40
+    assert c["s"] == sorted(c["s"]) and c["s"][-1] == 10000
+    assert "tiny" not in rel["person_curves"]["cregit-tokens|cregit-unify|maintainers-list"]
+    tops = rel["top_firms"]["cregit-tokens|cregit-unify|orgdb-4.9|maintainers-list"]["net"]
+    assert [rel["firm_names"][i] for i, _ in tops] == ["acme", "globex", "initech"]
+
+
+def test_no_person_ids(built):
+    out, info = built
+    html = out.read_text()
+    raw = json.dumps(decode(html))
+    assert info["person_ids_checked"] == len(PERSONS)
+    for p in PERSONS:
+        assert p not in raw and p not in html
+
+
+def test_leak_fails_the_build(tmp_path):
+    make_run(tmp_path / "runs", leak_name=PERSONS[0])
+    with pytest.raises(site.BuildError, match="person ids"):
+        site.build(["vt"], tmp_path / "x.html", [tmp_path / "runs"], mirror=None)
+    assert not (tmp_path / "x.html").exists()
+
+
+def test_page_is_self_contained_and_small(built):
+    out, info = built
+    html = out.read_text()
+    assert info["bytes"] == len(html.encode()) < site.MAX_BYTES
+    assert "<script src" not in html and "<link" not in html
+    for lib in ("vega-embed", "vega-lite", "BSD"):
+        assert lib in html
+    assert "DecompressionStream" in html
+
+
+def test_no_orgs_gives_a_placeholder(tmp_path):
+    make_run(tmp_path / "runs", orgs=False)
+    out = tmp_path / "x.html"
+    site.build(["vt"], out, [tmp_path / "runs"], mirror=None)
+    assert decode(out.read_text())["releases"][0]["orgs"] is None
+
+
+def test_limitations_parse():
+    md = ("## Metrics\n\n9. **Truck factor ties.** The loop must break ties. Source: [x](./y.md).\n"
+          "   It uses units.\n10. **Expert fallback.** When no holder reaches 5%.\n")
+    items = content.parse_limitations(md)
+    assert [(i["n"], i["group"], i["title"]) for i in items] == [
+        (9, "Metrics", "Truck factor ties."), (10, "Metrics", "Expert fallback.")]
+    assert "](" not in items[0]["text"]
+
+
+@pytest.mark.skipif(not (REAL_PAGE.is_file() and (REAL_RUN / "tables" / "holders.parquet").is_file()),
+                    reason="no real v7.3 page or tables")
+def test_real_page_has_no_person_ids_and_fits():
+    html = REAL_PAGE.read_text()
+    assert len(html.encode()) < site.MAX_BYTES
+    with duckdb.connect() as con:
+        con.execute("SET memory_limit='1.5GB'")
+        ids = {r[0] for r in con.execute(
+            f"SELECT DISTINCT holder FROM '{REAL_RUN / 'tables' / 'holders.parquet'}' WHERE layer = 'person'").fetchall()}
+    assert len(ids) > 1000
+    raw = json.dumps(decode(html))
+    assert not site.leaked_ids(raw, ids) and not site.leaked_ids(html, ids)
