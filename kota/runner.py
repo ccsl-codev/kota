@@ -35,7 +35,7 @@ from pathlib import Path
 import duckdb
 
 from kota import __version__, cost, releases
-from kota.stages import tokens as tok
+from kota.stages import sections, tokens as tok
 
 WORK_ROOT = tok.WORK_ROOT
 KOTA_REPO = Path(__file__).resolve().parents[1]
@@ -773,6 +773,7 @@ class Runner:
                             f"union_by_name = true)) TO {_lit(tmp)} (FORMAT parquet)")
                 os.replace(tmp, out)
                 outputs.append(out)
+        outputs += sections.publish(self, tables)
         rows = cost.read_cost(self.dir / "cost") if list((self.dir / "cost").glob("cost-*.parquet")) else []
         rows += tok.read_cost(self.dir / "tokens", self.tag, self.name)
         outputs.append(_write_rows(tables / "cost.parquet", COST_COLUMNS, rows))

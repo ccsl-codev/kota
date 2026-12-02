@@ -215,7 +215,8 @@ def test_one_release_end_to_end(env):
 
     tables = run_dir(env) / "tables"
     assert {p.name for p in tables.glob("*.parquet")} == {"holders.parquet", "metrics.parquet",
-                                                          "files.parquet", "run.parquet", "cost.parquet"}
+                                                          "files.parquet", "run.parquet", "cost.parquet",
+                                                          "sections.parquet"}
     metrics = read(tables / "metrics.parquet")
     assert {m["attribution"] for m in metrics} == {"cregit-tokens", "git-blame-lines-c100",
                                                    "git-blame-lines-plain"}
@@ -251,6 +252,18 @@ def test_no_names_or_emails_in_published_tables(env):
     blob = "".join(json.dumps(read(p), default=str) for p in (run_dir(env) / "tables").glob("*.parquet"))
     for name, email in AUTHORS:
         assert name not in blob and email not in blob and name.split()[0] not in blob
+
+
+def test_publish_writes_the_maintainers_sections(env):
+    drive_to_complete(env)
+    rows = {r["title"]: r for r in read(run_dir(env) / "tables" / "sections.parquet")}
+    a = rows["ALPHA DRIVER"]
+    lines = (FIXTURES / "maintainers" / "MAINTAINERS").read_text().splitlines()
+    assert lines[a["line"] - 1] == "ALPHA DRIVER" and a["source_url"].endswith(f"?h=v7.3#n{a['line']}")
+    assert a["maintainers"] == [{"name": "Example Maintainer", "email": "maintainer@example.org",
+                                 "organization": "independent", "organization_parent": "independent"}]
+    assert (rows["THE REST"]["matched_files"], rows["FILESYSTEMS"]["matched_files"]) == (2, 1)
+    assert rows["FILESYSTEMS"]["matched_tokens"] > 0 and rows["FILESYSTEMS"]["matched_lines"] == 3
 
 
 def test_a_complete_release_runs_nothing_again(env):

@@ -43,6 +43,8 @@ class _Section:
     excludes: list[str] = field(default_factory=list)
     regexes: list[str] = field(default_factory=list)
     lists: list[str] = field(default_factory=list)
+    line: int = 0
+    entries: list[tuple[str, str]] = field(default_factory=list)
 
 
 def parse_maintainers(text: str) -> list[_Section]:
@@ -53,7 +55,7 @@ def parse_maintainers(text: str) -> list[_Section]:
         if cur is not None and (cur.globs or cur.regexes or cur.lists):
             sections.append(cur)
 
-    for raw in text.splitlines():
+    for lineno, raw in enumerate(text.splitlines(), start=1):
         line = raw.rstrip("\n")
         if not line.strip():
             close()
@@ -62,6 +64,7 @@ def parse_maintainers(text: str) -> list[_Section]:
         m = _TYPE_LINE.match(line)
         if m and cur is not None:
             kind, value = m.group(1), m.group(2).strip()
+            cur.entries.append((kind, value))
             if kind == "F" and value:
                 cur.globs.append(value)
             elif kind == "X" and value:
@@ -72,7 +75,7 @@ def parse_maintainers(text: str) -> list[_Section]:
                 cur.lists.append(value.split("(")[0].strip().lower())
         elif not m and not line.startswith((" ", "\t")):
             close()
-            cur = _Section(title=line.strip())
+            cur = _Section(title=line.strip(), line=lineno)
     close()
     return sections
 

@@ -14,11 +14,36 @@ import pytest
 
 from kota.site import build as site
 from kota.site import content
+from kota.stages import sections as maint
 
 KEYS = {"release": "vt", "attribution": "cregit-tokens", "identity": "cregit-unify", "tie_break": "units"}
 PERSONS = [f"{i:016x}" for i in range(0xA11CE00000000000, 0xA11CE00000000000 + 40)]
 FIRMS = ["acme", "globex", "initech"]
 REAL_RUN = Path.home() / "Projects" / "kota-work" / "runs" / "v7.3"
+MAINTAINERS = """List of maintainers
+
+NET CORE
+M:\tNora Netter <nora@acme.test>
+R:\tHex Name <0123456789abcdef@globex.test>
+L:\tnetdev@x
+S:\tMaintained
+W:\thttps://net.example.test/
+T:\tgit git://git.example.test/net.git
+F:\tnet/a.c
+
+NET DRIVERS
+M:\tDan Driver <dan@acme.test>
+L:\tnetdev@x
+S:\tOdd Fixes
+F:\tnet/b.c
+"""
+
+
+class _Aff:
+    def organization(self, email, when=None):
+        return email.split("@")[1].split(".")[0] if email else "unknown"
+
+
 REAL_PAGE = Path.home() / "Projects" / "kota-work" / "site" / "kota-explorer-v7.3.html"
 
 
@@ -81,6 +106,9 @@ def make_run(root: Path, *, leak_name: str | None = None, orgs: bool = True) -> 
         con.execute(f"COPY (SELECT * EXCLUDE (subsystems), [subsystems] AS subsystems FROM "
                     f"'{run / 'tables' / 'files_flat.parquet'}') TO '{run / 'tables' / 'files.parquet'}' (FORMAT parquet)")
     (run / "tables" / "files_flat.parquet").unlink()
+    maint.write(maint.build(MAINTAINERS, ["net/a.c", "net/b.c", "sound/c.c"], release="vt", affiliation=_Aff(),
+                        parent=_Aff(), matched=maint.matched_counts(run / "tables" / "files.parquet")),
+              run / "tables" / "sections.parquet")
     sweep = []
     for m in metrics:
         for er, tau in (("share", 0.05), ("share", 0.5), ("doa-avelino-2016", None)):
@@ -148,6 +176,40 @@ def test_bundle_schema(built):
     assert rel["community_map"]["netdev@x"][0][0] in {"NET CORE", "NET DRIVERS"}
     assert rel["orgs"]["tables"]["cregit-tokens|cregit-unify|orgdb-4.9"]["org_summary"]["name"][0] == "Acme"
     assert [x["n"] for x in b["text"]["limitations"]] == list(range(1, 15))
+
+
+def test_sections_carry_public_maintainer_names(built):
+    out, _ = built
+    html = out.read_text()
+    rel = decode(html)["releases"][0]
+    t = rel["sections"]["table"]
+    assert rel["meta"]["sources"]["sections"].endswith("vt/tables/sections.parquet")
+    assert rel["sections"]["people"] == ["name", "email", "organization", "organization_parent"]
+    i = t["title"].index("NET CORE")
+    assert t["line"][i] == 3 and t["source_url"][i].endswith("MAINTAINERS?h=vt#n3")
+    assert t["maintainers"][i] == [["Nora Netter", "nora@acme.test", "acme", "acme"]]
+    assert t["entries"][i][0] == ["M", "Nora Netter <nora@acme.test>"]
+    assert t["subsystem_lists"][i] == ["netdev@x"] and t["matched_files"][i] == 1
+    assert "maintPanel" in html and 'name="robots"' not in html
+
+
+def test_noindex_adds_the_robots_meta(tmp_path):
+    make_run(tmp_path / "runs")
+    out = tmp_path / "x.html"
+    site.build(["vt"], out, [tmp_path / "runs"], mirror=None, noindex=True)
+    head = out.read_text().split("</head>")[0]
+    assert head.count('<meta name="robots" content="noindex, nofollow">') == 1
+    assert "@@HEAD@@" not in out.read_text()
+
+
+def test_noindex_flag_of_the_cli(tmp_path, monkeypatch):
+    seen = {}
+    monkeypatch.setattr(site, "build", lambda *a, **kw: seen.update(kw) or {"out": "x"})
+    monkeypatch.setattr(site, "wait_for_memory", lambda _: None)
+    assert site.main(["--release", "vt", "--out", str(tmp_path / "x.html"), "--noindex"]) == 0
+    assert seen["noindex"] is True
+    assert site.main(["--release", "vt", "--out", str(tmp_path / "x.html")]) == 0
+    assert seen["noindex"] is False
 
 
 def test_curves_are_log_spaced(built):

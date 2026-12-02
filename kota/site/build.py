@@ -4,8 +4,11 @@ The builder reads the KOTA tables of one or more runs, keeps aggregated values o
 them as one JSON bundle, compresses it with gzip and embeds it in base64 in the page. The page
 decompresses the bundle with ``DecompressionStream`` and needs no network.
 
-Persons never appear by id: the bundle holds person counts and anonymous ranks (P1, P2, ...).
-The build fails when a person holder id of the source tables is in the bundle or the page.
+Authorship holders never appear by id: the bundle holds person counts and anonymous ranks (P1,
+P2, ...). The build fails when a person holder id of the source tables is in the bundle or the
+page. The MAINTAINERS sections (``tables/sections.parquet``) are in the bundle with the names
+and e-mails of their maintainers and reviewers: these come from the public MAINTAINERS file of
+the source code. The check looks for the person holder ids only, so these names pass it.
 
 Sources, per run directory, in this order (the first that exists wins):
 
@@ -62,6 +65,7 @@ ORG_RECENT = 15
 MAX_BYTES = 15 * 1024 * 1024
 MIN_MEM_GB = 4.0
 PERSON_ID = re.compile(r"[0-9a-f]{16}")
+ROBOTS = '<meta name="robots" content="noindex, nofollow">\n'
 ORG_TABLES = ("org_summary", "org_subsystems", "org_activity", "org_recent")
 UNSAFE_COLUMNS = ("holder", "email", "author", "name_raw", "person_id")
 
@@ -469,6 +473,26 @@ def org_tables(con, run: Path) -> dict | None:
             "stats": json.loads(stats.read_text()) if stats.is_file() else None}
 
 
+def section_table(con, run: Path) -> dict | None:
+    """The MAINTAINERS sections of ``tables/sections.parquet``: the entry lines, the maintainers
+    and reviewers (public names and e-mails of the MAINTAINERS file) and the matched files."""
+    p = run / "tables" / "sections.parquet"
+    if not p.is_file():
+        return None
+    rows = _rows(con, f"""SELECT title, line, source_url, status, entries, maintainers, reviewers,
+                                 maintainer_orgs, maintainer_orgs_parent, subsystem_lists, tree_files,
+                                 matched_files, matched_tokens, matched_lines
+                          FROM read_parquet({_lit(p)}) ORDER BY line""")
+    people = ("name", "email", "organization", "organization_parent")
+    for r in rows:
+        r["entries"] = [[e["tag"], e["value"]] for e in r["entries"] or []]
+        for k in ("maintainers", "reviewers"):
+            r[k] = [[x[c] for c in people] for x in r[k] or []]
+        for k in ("maintainer_orgs", "maintainer_orgs_parent"):
+            r[k] = [[x["organization"], x["maintainers"]] for x in r[k] or []]
+    return {"source": _rel(p, run), "people": list(people), "table": columnar(rows)}
+
+
 def run_meta(con, run: Path, sources: dict, commit: str | None) -> dict:
     tables = run / "tables"
     meta: dict = {"release": run.name, "commit": commit, "published": None, "adapters": None,
@@ -537,15 +561,18 @@ def build_release(tag: str, roots: list[Path], memory_limit: str, floor: int,
         commit = release_commit(run, mirror)
         cmap = community_map(con, run, sources, commit, mirror)
         orgs = org_tables(con, run)
+        secs = section_table(con, run)
         meta = run_meta(con, run, sources, commit)
     finally:
         con.close()
     meta["sources"].update({"sweep": sweep_src, "tree": tree_src, "community_map": cmap["source"],
-                            "orgs": orgs["sources"] if orgs else None})
+                            "orgs": orgs["sources"] if orgs else None,
+                            "sections": secs["source"] if secs else None})
     release = {"tag": tag, "meta": meta, "combos": combos, "rules": rules, "curve_floor": floor,
                "subsystems": subs, "person_curves": pcurves, "firm_curves": fcurves,
                "firm_names": firm_names, "top_firms": tops, "expert_sweep": sweep_data,
-               "expert_kernel": kernel, "tree": tree, "community_map": cmap["map"], "orgs": orgs}
+               "expert_kernel": kernel, "tree": tree, "community_map": cmap["map"], "orgs": orgs,
+               "sections": secs}
     return release, ids
 
 
@@ -582,8 +609,9 @@ def leaked_ids(text: str, ids: set[str]) -> set[str]:
     return {m for m in PERSON_ID.findall(text) if m in ids}
 
 
-def render(b64: str, title: str) -> str:
+def render(b64: str, title: str, noindex: bool = False) -> str:
     template = (HERE / "template.html").read_text()
+    template = template.replace("@@HEAD@@", ROBOTS if noindex else "")
     vendor = "\n".join((VENDOR / f).read_text() for f in VENDOR_FILES)
     licenses = "\n\n".join(f"{f}\n{(VENDOR / f).read_text()}" for f in VENDOR_LICENSES)
     if "</script" in vendor.lower():
@@ -597,14 +625,15 @@ def render(b64: str, title: str) -> str:
     return out.replace("@@VENDOR@@", vendor)
 
 
-def build(tags: list[str], out: Path, roots: list[Path] | None = None, **kw) -> dict:
+def build(tags: list[str], out: Path, roots: list[Path] | None = None, *, noindex: bool = False,
+          **kw) -> dict:
     roots = roots or default_roots()
     bundle, ids = make_bundle(tags, roots, **kw)
     raw, b64 = encode(bundle)
     leak = leaked_ids(raw.decode(), ids)
     if leak:
         raise BuildError(f"{len(leak)} person ids are in the bundle")
-    html = render(b64, f"KOTA explorer, {', '.join(tags)}")
+    html = render(b64, f"KOTA explorer, {', '.join(tags)}", noindex=noindex)
     if leaked_ids(html, ids):
         raise BuildError("a person id is in the page")
     if len(html.encode()) > MAX_BYTES:
@@ -629,12 +658,15 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--mirror", type=Path, default=Path.home() / "Projects" / "kota-work" / "linux.git")
     ap.add_argument("--limitations", type=Path, help="a LIMITATIONS.md to read the numbered limits from")
     ap.add_argument("--min-mem-gb", type=float, default=MIN_MEM_GB)
+    ap.add_argument("--noindex", action="store_true",
+                    help='add <meta name="robots" content="noindex, nofollow"> to the page')
     args = ap.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
     wait_for_memory(args.min_mem_gb)
     try:
         info = build(args.release, args.out, args.runs_root, memory_limit=args.memory_limit,
-                     floor=args.curve_floor, mirror=args.mirror, limitations=args.limitations)
+                     floor=args.curve_floor, mirror=args.mirror, limitations=args.limitations,
+                     noindex=args.noindex)
     except BuildError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1

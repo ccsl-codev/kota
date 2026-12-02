@@ -267,7 +267,12 @@
   const divergingScale = () => ({ domainMid: 0, interpolate: 'lab', range: [css('--div-neg'), css('--div-mid'), css('--div-pos')] });
 
   // ---------- shared blocks ----------
-  const para = (t) => (Array.isArray(t) ? t.map((x) => el('p', null, x)) : el('p', null, t));
+  const para = (t) => {
+    if (!Array.isArray(t)) return el('p', null, t);
+    const f = document.createDocumentFragment();
+    f.append(...t.map((x) => el('p', null, x)));
+    return f;
+  };
   function computedCommon(o = {}) {
     const m = meta();
     const out = [
@@ -400,6 +405,7 @@
         { s: 'Expert rule', d: src.sweep ? 'the expert-rule sweep' : 'not in this build', p: src.sweep || '–' },
         { s: 'Heat tree', d: src.tree.length ? 'the tree tables' : 'not in this build', p: src.tree.join(' · ') || '–' },
         { s: 'Subsystems (community drill-down)', d: src.community_map || 'not in this build', p: '–' },
+        { s: 'Subsystems (MAINTAINERS entries)', d: src.sections ? `the MAINTAINERS sections at ${R().tag}, with public maintainer and reviewer names` : 'not in this build', p: src.sections || '–' },
         { s: 'Organizations', d: src.orgs ? 'the organization tables' : 'not in this build', p: (src.orgs || []).join(' · ') || '–' },
       ]),
       el('p', { class: 'caption' }, `File built ${B.built} by KOTA ${B.builder.kota_version} (commit ${(B.builder.kota_commit || '').slice(0, 12)}).`),
@@ -485,10 +491,100 @@
         'The “p” columns are the person layer and the “f” columns the firm layer. A subsystem is reversed when firm-TF is above person-TF.',
         ex ? `Example: ${ex.name} has ${fInt(ex.p_holders)} persons and ${fInt(ex.f_holders)} firms; ${fInt(ex.pony)} persons and ${fInt(ex.f_ef)} firms hold half of its units (Pony Factor and Elephant Factor). Its person-TF is ${fInt(ex.p_tf)} and its firm-TF is ${fInt(ex.f_tf)}.` : '',
       ],
-      computed: computedCommon().concat(R().meta.sources.community_map ? [`Community drill-down: ${R().meta.sources.community_map}. A file is in a community when its MAINTAINERS section names the list.`] : []),
+      computed: computedCommon().concat(R().meta.sources.community_map ? [`Community drill-down: ${R().meta.sources.community_map}. A file is in a community when its MAINTAINERS section names the list.`] : [],
+        R().meta.sources.sections ? [`MAINTAINERS entries: ${R().meta.sources.sections}, from MAINTAINERS at ${R().tag}. The entry text is rebuilt from the lines of the section in file order. Maintainer and reviewer names and e-mails come from this public file; the organization comes from the e-mail domain.`] : []),
       limits: [1, 2, 7, 9, 10, 11],
     }));
   };
+
+  // ---------- MAINTAINERS metadata (public names and e-mails of the MAINTAINERS file) ----------
+  function secIndex() {
+    const st = R().sections;
+    if (!st) return null;
+    const key = 'sec|' + R().tag;
+    if (!cache.has(key)) {
+      const t = st.table, byTitle = new Map(), byList = new Map();
+      t.title.forEach((x, i) => {
+        byTitle.set(x, i);
+        for (const l of t.subsystem_lists[i] || []) (byList.get(l) || byList.set(l, []).get(l)).push(i);
+      });
+      cache.set(key, { t, byTitle, byList });
+    }
+    return cache.get(key);
+  }
+  function secRow(i) {
+    const { t } = secIndex();
+    const r = {};
+    for (const k of Object.keys(t)) r[k] = t[k][i];
+    return r;
+  }
+  const plural = (n, w) => `${fInt(n)} ${w}${n === 1 ? '' : 's'}`;
+  const entryText = (r) => [r.title, ...r.entries.map(([t, v]) => `${t}:\t${v}`)].join('\n');
+  const entryValues = (r, tag) => r.entries.filter((e) => e[0] === tag).map((e) => e[1]);
+  const linkOrText = (v) => (/^https?:\/\//.test(v) ? el('a', { href: v, rel: 'noopener' }, v) : v);
+  const people = (list) => (list || []).map(([name, email, org, parent]) => ({ name, email, org, parent }));
+  function peopleTable(label, list) {
+    if (!list.length) return el('p', { class: 'small' }, `${label}: none in the entry.`);
+    return table([{ key: 'name', label: 'name' }, { key: 'email', label: 'e-mail', cls: 'mono' },
+      { key: 'org', label: 'organization (orgdb-4.9)' }, { key: 'parent', label: 'top parent (orgdb-4.9-parent)' }], list, { caption: label });
+  }
+  function sectionPanel(r, open) {
+    const box = el('details', { class: 'panel maint', open: open ? true : null });
+    const ms = people(r.maintainers), rs = people(r.reviewers);
+    const links = [['W', 'web page'], ['B', 'bug reports'], ['C', 'chat'], ['Q', 'patchwork'], ['P', 'profile']]
+      .flatMap(([tag, what]) => entryValues(r, tag).map((v) => ({ what, tag, v })));
+    box.append(el('summary', null, el('strong', null, 'MAINTAINERS entry: ' + r.title), ` · ${r.status || 'no status'} · ${plural(ms.length, 'maintainer')}, ${plural(rs.length, 'reviewer')}`),
+      el('p', { class: 'small' }, `Line ${fInt(r.line)} of MAINTAINERS at ${R().tag}: `, el('a', { href: r.source_url, rel: 'noopener' }, r.source_url)),
+      el('div', { class: 'tiles' }, tile(r.status || '–', 'status (S:)'), tile(fInt(ms.length), 'maintainers (M:)'),
+        tile(fInt(rs.length), 'reviewers (R:)'), tile(fInt(r.tree_files), 'files in the tree'),
+        tile(fInt(r.matched_files), 'files with tokens'), tile(fInt(r.matched_tokens), 'tokens'), tile(fInt(r.matched_lines), 'lines (git blame)')),
+      el('pre', { class: 'entry', 'aria-label': 'The MAINTAINERS entry' }, entryText(r)),
+      el('dl', { class: 'meta' },
+        el('dt', null, 'Mailing lists (L:)'), el('dd', null, entryValues(r, 'L').join(' · ') || '–'),
+        el('dt', null, 'Trees (T:)'), el('dd', { class: 'mono' }, entryValues(r, 'T').join(' · ') || '–'),
+        el('dt', null, 'Links'), el('dd', null, links.length ? links.map((x, i) => [i ? ' · ' : '', `${x.what} (${x.tag}:) `, linkOrText(x.v)]) : '–'),
+        el('dt', null, 'Maintainer organizations'), el('dd', null, (r.maintainer_orgs || []).map(([o, n]) => `${o} (${n})`).join(' · ') || '–')),
+      peopleTable('Maintainers (M:)', ms), peopleTable('Reviewers (R:)', rs),
+      el('p', { class: 'caption' }, 'Files in the tree: the files at the tag whose most specific MAINTAINERS section is this one. Files with tokens and tokens: the same files in the token tables (cregit-tokens). Lines: the git blame lines of these files (git-blame-lines-plain). Names and e-mails come from the public MAINTAINERS file; the organization comes from the e-mail domain.'));
+    return box;
+  }
+  const LIST_SECTIONS = 60;
+  function listPanel(name, idx, open) {
+    const rows = (idx.byList.get(name) || []).map(secRow);
+    const box = el('details', { class: 'panel maint', open: open ? true : null });
+    box.append(el('summary', null, el('strong', null, `MAINTAINERS sections of the list ${name}`), ` · ${fInt(rows.length)} sections`));
+    if (!rows.length) {
+      box.append(el('p', { class: 'small', text: 'No MAINTAINERS section names this list.' }));
+      return box;
+    }
+    rows.sort((a, b) => (b.matched_tokens || 0) - (a.matched_tokens || 0) || a.line - b.line);
+    box.append(table([
+      { key: 'title', label: 'section', cell: (x) => el('a', { href: linkTo({ view: 'subsystems', rule: 'maintainers-section', sub: x.title, q: '', comm: '' }), target: '_self' }, x.title) },
+      { key: 'status', label: 'status' },
+      { key: 'maintainers', label: 'maintainers (M:)', cell: (x) => people(x.maintainers).map((p) => p.name || p.email).join(', ') || '–' },
+      { key: 'orgs', label: 'organizations', cell: (x) => (x.maintainer_orgs || []).map(([o, n]) => `${o} (${n})`).join(', ') || '–' },
+      { key: 'matched_files', label: 'files with tokens', num: true, fmt: fInt },
+      { key: 'matched_tokens', label: 'tokens', num: true, fmt: fInt },
+      { key: 'line', label: 'source', cell: (x) => el('a', { href: x.source_url, rel: 'noopener' }, `line ${fInt(x.line)}`) }], rows.slice(0, LIST_SECTIONS)),
+    el('p', { class: 'caption' }, (rows.length > LIST_SECTIONS ? `The ${LIST_SECTIONS} sections with the most tokens are in the table; ${fInt(rows.length - LIST_SECTIONS)} more are not. ` : '') +
+      'A section is in the list when one of its L: lines names the list. Select a section to see its full entry.'));
+    return box;
+  }
+  function maintPanel(name, rule, open) {
+    const idx = secIndex();
+    if (!idx || name === '(all)') return null;
+    if (rule === 'maintainers-section') {
+      const i = idx.byTitle.get(name);
+      return i == null ? null : sectionPanel(secRow(i), open);
+    }
+    if (rule === 'maintainers-list') return listPanel(name, idx, open);
+    return null;
+  }
+
+  function maintSection(names) {
+    const panels = names.map((n) => maintPanel(n, S.rule, false)).filter(Boolean);
+    return el('div', null, panels.length ? [el('h2', { text: 'MAINTAINERS entries of the chosen subsystems' }), panels] : null);
+  }
 
   function detail(name) {
     const r = byName(name);
@@ -503,7 +599,8 @@
       tile(fInt(r.units), 'units'), tile(fInt(r.files), 'files'), tile(fInt(r.p_holders), 'persons'), tile(fInt(r.f_holders), 'firms'),
       tile(fInt(r.p_tf), 'person-TF'), tile(fInt(r.f_tf), 'firm-TF'), tile(fNum(r.ratio, 2), 'ratio'), tile(fNum(r.log2_ratio, 2), 'log2 ratio'),
       tile(r.reversed ? 'yes' : 'no', 'reversed'), tile(fInt(r.pony), 'Pony Factor'), tile(fInt(r.f_ef), 'Elephant Factor (firms)'),
-      tile(fPct(r.coverage), 'firm coverage'), tile(fNum(r.p_eff, 1), 'effective persons'), tile(fNum(r.f_eff, 1), 'effective firms')));
+      tile(fPct(r.coverage), 'firm coverage'), tile(fNum(r.p_eff, 1), 'effective persons'), tile(fNum(r.f_eff, 1), 'effective firms')),
+      maintPanel(name, S.rule, true));
     const parts = [{ who: 'firms', share: r.coverage, what: 'organizations of the database' }]
       .concat(PSEUDO.map(([k, id, what]) => ({ who: id, share: r[k], what })));
     box.append(el('h3', { text: 'Units by kind of firm-layer holder' }),
@@ -846,6 +943,7 @@
           color: { field: 'who', type: 'nominal', scale: COLOR_LAYER(), legend: { orient: 'bottom', title: null } },
           tooltip: [{ field: 'who', title: 'layer' }, { field: 'k', title: 'largest holders left out' }, { field: 'x', format: '.2%', title: 'x' }, { field: 'y', format: '.1%', title: 'y' }] } });
     }
+    root.append(maintSection(names));
     const ex = byName(names.find((n) => n !== '(all)') || names[0]);
     root.append(notes({
       shows: 'For each chosen subsystem, the share of its units that the k largest holders hold together (the top-k curve), for persons and for firms. Under it, the top end of the Lorenz curve: the part with the largest holders.',
@@ -918,6 +1016,7 @@
         encoding: { x: { field: 'x', type: 'quantitative' }, y: { field: 'y', type: 'quantitative' }, text: { field: 'name' } } },
     ] });
     root.append(el('p', { class: 'caption' }, `${fInt(pts.length)} subsystems. The chosen subsystems are orange, with their names.`));
+    root.append(maintSection(names));
     const ex = sel.find((r) => r.name !== '(all)') || sel[0];
     root.append(notes({
       shows: 'The concentration ratios CR1, CR4 and CR10 of the chosen subsystems, a table of all concentration measures of these subsystems, and a scatter plot of one measure on the person layer against the same measure on the firm layer for all subsystems of the rule.',
@@ -1173,6 +1272,9 @@
       para(['KOTA takes the source files that are alive at the release tag. An attribution adapter cuts each file into units (tokens or lines) and gives each unit to one commit. An identity adapter maps the author of each commit to a person. An affiliation adapter maps the e-mail address of the author to an organization.',
         'The person layer has persons as holders. The firm layer has organizations as holders. Four pseudo ids of the firm layer are not firms: independent, free-provider, pre-git-import and unknown. The firm measures leave them out. Firm coverage = units of firms / all units of the subsystem.',
         'A subsystem rule maps each file to zero, one or more subsystems. A file in two subsystems counts in both. Each rule also has the row (all), the whole kernel.']),
+      el('h2', { text: 'Persons and names' }),
+      para(['Authorship holders are the persons who hold tokens or lines. They appear only as counts and as anonymous ranks (P1, P2, ...). Their pseudonym ids are not in this file: the build stops when one of them is in the data.',
+        'Maintainer and reviewer names and e-mails come from the public MAINTAINERS file of the source code at the release tag (M: and R: lines). The subsystem panels show them with the MAINTAINERS entry. The organization of a maintainer comes from the e-mail domain, with the organization database (orgdb-4.9 and orgdb-4.9-parent).']),
       el('h2', { text: 'Truck factor' }),
       para(['First, an expert rule gives each file its experts. Then a greedy loop removes holders. Each step removes the holder that is the only expert of the most files; when no holder is the only expert of a file, the step removes the holder that is an expert of the most files that still have an expert. The loop stops when more than 50% of the files have no expert (orphan files). The truck factor (TF) is the number of holders removed.',
         'Ties: the holder with more units goes first, then the holder with the larger id. Person-TF is the TF of the person layer, firm-TF the TF of the firm layer.']),
@@ -1202,7 +1304,7 @@
         { k: 'file built', v: `${B.built}, KOTA ${B.builder.kota_version}, commit ${B.builder.kota_commit || '–'}` },
       ]),
       el('h3', { text: 'Source tables' }),
-      el('ul', { class: 'small mono' }, [...m.sources.metrics, ...m.sources.holders, ...m.sources.files, m.sources.sweep, ...m.sources.tree, ...(m.sources.orgs || [])].filter(Boolean).map((p) => el('li', null, p))));
+      el('ul', { class: 'small mono' }, [...m.sources.metrics, ...m.sources.holders, ...m.sources.files, m.sources.sweep, ...m.sources.tree, ...(m.sources.orgs || []), m.sources.sections].filter(Boolean).map((p) => el('li', null, p))));
     if (m.adapters) {
       root.append(el('h3', { text: 'Adapter versions (run.parquet)' }),
         table([{ key: 'kind', label: 'kind' }, { key: 'name', label: 'name' }, { key: 'version', label: 'version', cls: 'mono' },
