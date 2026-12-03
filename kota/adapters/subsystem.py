@@ -29,7 +29,7 @@ import re
 from collections import defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Iterable
+from typing import Callable, Iterable, Mapping
 
 ROOT_LABEL = "(root)"
 
@@ -283,22 +283,211 @@ class PiloneMeirelles2026Adapter:
         return []
 
 
+OTHER_LABEL = "(other)"
+ADAPTIVE_MIN_UNITS = 50_000
+ADAPTIVE_MAX_UNITS = 2_000_000
+ADAPTIVE_HARD_FACTOR = 4
+
+
+def format_units(n: int) -> str:
+    """``50000`` -> ``50k``, ``2000000`` -> ``2m``; other counts stay digits."""
+    for div, suffix in ((1_000_000, "m"), (1_000, "k")):
+        if n >= div and n % div == 0:
+            return f"{n // div}{suffix}"
+    return str(n)
+
+
+def parse_units(text: str) -> int:
+    m = re.fullmatch(r"(\d+)([km]?)", text)
+    if not m:
+        raise ValueError(f"bad unit count {text!r}; use digits with an optional k or m")
+    return int(m.group(1)) * {"": 1, "k": 1_000, "m": 1_000_000}[m.group(2)]
+
+
+class AdaptiveDirAdapter:
+    """A subsystem is a folder, split from the root down until each part holds at most
+    ``max_units``; parts below ``min_units`` are grouped into one ``<parent>/(other)``.
+
+    ``sizes`` maps each file path to its units at the release. A folder above
+    ``max_units`` is split into its subfolders and its own direct files; a folder at or
+    below it is one subsystem (labelled by its path; a large single file by its path).
+    The children of a split folder below ``min_units`` form ``<parent>/(other)``
+    (``(root)/(other)`` at the root). When that group is itself below ``min_units``, the
+    smallest sibling that is not split again joins it, as long as one sibling stays out.
+    A split folder whose children are all below ``min_units`` stays one subsystem. A file
+    not in ``sizes`` counts as 0 units.
+
+    With ``respect_maintainers`` (``text`` or ``path`` gives MAINTAINERS), a folder stays
+    one subsystem up to ``hard_max_units`` when one section has an ``F:`` value naming
+    that folder and the files where the section wins (as in ``maintainers-section``) are
+    exactly the files of the folder. ``files`` (every path of the tree) joins the paths of
+    ``sizes`` for that test and for telling folders from files in ``F:`` values.
+
+    The name carries the parameters: ``adaptive-dir-50k-2m``, plus ``-hard<N>`` when
+    ``hard_max_units`` is not ``4 * max_units`` and ``-nomnt`` without the override.
+    """
+
+    def __init__(self, sizes: Mapping[str, int] | None = None, *,
+                 min_units: int = ADAPTIVE_MIN_UNITS, max_units: int = ADAPTIVE_MAX_UNITS,
+                 respect_maintainers: bool = True, hard_max_units: int | None = None,
+                 text: str | None = None, path: str | os.PathLike | None = None,
+                 files: Iterable[str] | None = None):
+        if hard_max_units is None:
+            hard_max_units = ADAPTIVE_HARD_FACTOR * max_units
+        if not 0 <= min_units <= max_units <= hard_max_units:
+            raise ValueError("need 0 <= min_units <= max_units <= hard_max_units")
+        self.min_units, self.max_units = min_units, max_units
+        self.hard_max_units = hard_max_units
+        self.respect_maintainers = respect_maintainers
+        name = f"adaptive-dir-{format_units(min_units)}-{format_units(max_units)}"
+        if not respect_maintainers:
+            name += "-nomnt"
+        elif hard_max_units != ADAPTIVE_HARD_FACTOR * max_units:
+            name += f"-hard{format_units(hard_max_units)}"
+        self.name = name
+
+        self._sizes = {p: int(u) for p, u in (sizes or {}).items()}
+        self._units: dict[str, int] = defaultdict(int)
+        self._children: dict[str, set[str]] = defaultdict(set)
+        for p, u in self._sizes.items():
+            parts = p.split("/")
+            parent = ""
+            for i in range(1, len(parts) + 1):
+                node = "/".join(parts[:i])
+                self._children[parent].add(node)
+                if i < len(parts):
+                    self._units[node] += u
+                parent = node
+            self._units[""] += u
+        self._protected = self._maintained_folders(text, path, files) if respect_maintainers else set()
+
+        self._kept: dict[str, dict[str, str | None]] = {}
+        self._decide("")
+
+    def _maintained_folders(self, text, path, files) -> set[str]:
+        if text is None and path is None:
+            return set()
+        universe = sorted(set(self._sizes) | set(files or ()))
+        folders: dict[str, int] = defaultdict(int)
+        for f in universe:
+            parts = f.split("/")
+            for i in range(1, len(parts)):
+                folders["/".join(parts[:i])] += 1
+        sections = parse_maintainers(_read(text, path))
+        candidates: dict[int, set[str]] = {}
+        for sid, sec in enumerate(sections):
+            dirs = {g.rstrip("/") for g in sec.globs} & folders.keys()
+            if dirs:
+                candidates[sid] = dirs
+        if not candidates:
+            return set()
+        matcher = _Matcher(sections, _dir_test(None, universe))
+        sid_of = {id(sec): sid for sid, sec in enumerate(sections)}
+        covered: dict[int, list[str]] = defaultdict(list)
+        for f in universe:
+            for sec in matcher.best(f):
+                sid = sid_of[id(sec)]
+                if sid in candidates:
+                    covered[sid].append(f)
+        out = set()
+        for sid, dirs in candidates.items():
+            got = covered.get(sid, [])
+            for d in dirs:
+                if len(got) == folders[d] and all(f.startswith(d + "/") for f in got):
+                    out.add(d)
+        return out
+
+    def _is_split(self, node: str) -> bool:
+        units = self._units.get(node)
+        if units is None or units <= self.max_units or not self._children.get(node):
+            return False
+        return not (node in self._protected and units <= self.hard_max_units)
+
+    def _size(self, node: str) -> int:
+        return self._units[node] if node in self._units else self._sizes.get(node, 0)
+
+    def _decide(self, d: str) -> bool:
+        """Split ``d`` and its descendants; return False when ``d`` stays one subsystem."""
+        if not self._is_split(d):
+            return False
+        kids = sorted(self._children[d])
+        small = [c for c in kids if self._size(c) < self.min_units]
+        big = [c for c in kids if self._size(c) >= self.min_units]
+        if not big:
+            return False
+        if small and sum(self._size(c) for c in small) < self.min_units and len(big) > 1:
+            leaves = [c for c in big if not self._is_split(c)]
+            if leaves:
+                big.remove(min(leaves, key=lambda c: (self._size(c), c)))
+        kept: dict[str, str | None] = {}
+        self._kept[d] = kept
+        for c in big:
+            kept[c] = None if self._decide(c) else c
+        return True
+
+    @staticmethod
+    def _other(folder: str) -> str:
+        return f"{folder or ROOT_LABEL}/{OTHER_LABEL}"
+
+    def subsystems(self, path: str) -> list[str]:
+        folder = ""
+        if folder not in self._kept:
+            return [ROOT_LABEL]
+        parts = path.split("/")
+        for i in range(1, len(parts) + 1):
+            node = "/".join(parts[:i])
+            kept = self._kept[folder]
+            if node not in kept:
+                return [self._other(folder)]
+            label = kept[node]
+            if label is not None:
+                return [label]
+            folder = node
+        return [self._other(folder)]
+
+    def units(self) -> dict[str, int]:
+        """Units per subsystem over the paths of ``sizes``."""
+        out: dict[str, int] = defaultdict(int)
+        for p, u in self._sizes.items():
+            out[self.subsystems(p)[0]] += u
+        return dict(out)
+
+
 ADAPTERS = {
     MaintainersListAdapter.name: MaintainersListAdapter,
     MaintainersSectionAdapter.name: MaintainersSectionAdapter,
     "top-dir": TopDirAdapter,
     PiloneMeirelles2026Adapter.name: PiloneMeirelles2026Adapter,
+    "adaptive-dir": AdaptiveDirAdapter,
 }
+
+_ADAPTIVE_NAME = re.compile(r"adaptive-dir-(\d+[km]?)-(\d+[km]?)(?:-hard(\d+[km]?))?(-nomnt)?")
+
+
+def _name_kwargs(name: str, kwargs: dict, values: dict) -> None:
+    for key, value in values.items():
+        if kwargs.setdefault(key, value) != value:
+            raise ValueError(f"{name!r} conflicts with {key}={kwargs[key]!r}")
 
 
 def make_subsystem_adapter(name: str, **kwargs):
-    """Build an adapter by name; ``top-dir-N`` is ``top-dir`` with ``depth=N``."""
+    """Build an adapter by name; ``top-dir-N`` is ``top-dir`` with ``depth=N``, and
+    ``adaptive-dir-<min>-<max>[-hard<N>][-nomnt]`` is ``adaptive-dir`` with those settings."""
     m = re.fullmatch(r"top-dir-(\d+)", name)
     if m:
-        depth = int(m.group(1))
-        if kwargs.setdefault("depth", depth) != depth:
-            raise ValueError(f"{name!r} conflicts with depth={kwargs['depth']}")
+        _name_kwargs(name, kwargs, {"depth": int(m.group(1))})
         name = "top-dir"
+    m = _ADAPTIVE_NAME.fullmatch(name)
+    if m:
+        lo, hi, hard, nomnt = m.groups()
+        values = {"min_units": parse_units(lo), "max_units": parse_units(hi),
+                  "respect_maintainers": not nomnt}
+        if hard:
+            if nomnt:
+                raise ValueError(f"{name!r}: -hard needs the MAINTAINERS override")
+            values["hard_max_units"] = parse_units(hard)
+        _name_kwargs(name, kwargs, values)
+        name = "adaptive-dir"
     try:
         cls = ADAPTERS[name]
     except KeyError:
