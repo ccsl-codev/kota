@@ -68,10 +68,11 @@ _BATCH = 200_000
 Commit = tuple[int, str, str, list[str]]
 
 
-def log_argv(mirror: str | os.PathLike, rev: str) -> list[str]:
+def log_argv(mirror: str | os.PathLike, rev: str, numstat: bool = False) -> list[str]:
+    """With ``numstat`` the path lines are ``added<TAB>removed<TAB>path`` (``-`` for binary)."""
     return ["git", "--git-dir", str(mirror), "-c", "core.quotePath=false",
             "-c", f"core.packedGitLimit={PACK_LIMIT}", "log", "--no-merges", "--no-mailmap",
-            "--no-renames", "--name-only", f"--format={FORMAT}", rev]
+            "--no-renames", "--numstat" if numstat else "--name-only", f"--format={FORMAT}", rev]
 
 
 def parse_log(lines: Iterable[str]) -> Iterator[Commit]:
@@ -91,9 +92,9 @@ def parse_log(lines: Iterable[str]) -> Iterator[Commit]:
         yield (*head, paths)
 
 
-def git_commits(mirror: str | os.PathLike, rev: str, stats: dict) -> Iterator[Commit]:
+def git_commits(mirror: str | os.PathLike, rev: str, stats: dict, numstat: bool = False) -> Iterator[Commit]:
     """Stream ``parse_log`` of ``rev`` from ``mirror`` (read only); raise if git fails."""
-    proc = subprocess.Popen(log_argv(mirror, rev), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+    proc = subprocess.Popen(log_argv(mirror, rev, numstat), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                             text=True, errors="replace")
     try:
         yield from parse_log(proc.stdout)
