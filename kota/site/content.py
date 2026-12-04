@@ -21,6 +21,10 @@ ADAPTERS = {
     "maintainers-section": "a subsystem is a section of MAINTAINERS (a title with F: or N: lines)",
     "top-dir-2": "a subsystem is a folder two levels below the root (for example drivers/net)",
     "pilone-meirelles-2026": "the subsystems of Pilone and Meirelles (ICSME 2026)",
+    "adaptive-dir": "a subsystem is a folder, split from the root down until each part holds at most "
+                    "the upper size; the small parts of a split folder form <folder>/(other); a folder "
+                    "that one MAINTAINERS section covers exactly stays whole up to 4 times the upper "
+                    "size; sizes are cregit-tokens units (adaptive-dir-<lower>-<upper>, here 50 k and 2 M)",
     "share": "a holder is an expert of a file when it holds at least tau of the file's units",
     "doa-avelino-2016": "a holder is an expert of a file when its Degree of Authorship (Avelino et "
                         "al., ICPC 2016) is high enough",

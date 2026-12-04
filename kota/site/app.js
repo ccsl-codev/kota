@@ -1,13 +1,17 @@
-/* KOTA explorer app. The data is the gzip JSON bundle in #kota-bundle; nothing loads from the network. */
+/* KOTA explorer app. The data is the gzip JSON bundle in #kota-bundle (and one history bundle per
+   release in script.kota-history); nothing loads from the network. Every view uses the global
+   selection: release, attribution, affiliation, subsystem rule and the included subsystems. */
 'use strict';
 (function () {
-  const SCHEMA = 1;
+  const SCHEMA = 2;
   const VL = 'https://vega.github.io/schema/vega-lite/v5.json';
   let B = null;
   const S = {};
   const charts = [];
   const cache = new Map();
+  const HIST = new Map();
   let tableLimit = 100;
+  let renderToken = 0;
 
   // ---------- small helpers ----------
   const el = (tag, props, ...kids) => {
@@ -44,6 +48,7 @@
     if (x >= 1e4) return (x / 1e3).toFixed(0) + ' k';
     return fInt(x);
   };
+  const fSigned = (x, d = 2) => (isNum(x) ? (x > 0 ? '+' : '') + fNum(x, d) : '–');
   const median = (a) => quantile(a, 0.5);
   function quantile(arr, q) {
     const a = arr.filter(isNum).sort((x, y) => x - y);
@@ -52,7 +57,9 @@
     return a[lo] + (a[hi] - a[lo]) * (pos - lo);
   }
   const uniq = (a) => [...new Set(a)];
+  const sum = (a) => a.reduce((s, x) => s + (isNum(x) ? x : 0), 0);
   const debounce = (fn, ms) => { let t; return (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), ms); }; };
+  const plural = (n, w, ws) => `${fInt(n)} ${n === 1 ? w : (ws || w + 's')}`;
 
   // ---------- vocabulary ----------
   const RULE_LABEL = {
@@ -61,13 +68,17 @@
     'top-dir-2': 'folders, 2 levels',
     'pilone-meirelles-2026': 'Pilone and Meirelles 2026',
   };
+  const ruleShort = (r) => RULE_LABEL[r] || (r.startsWith('adaptive-dir') ? 'adaptive folders' : r);
+  const ruleLabel = (r) => `${ruleShort(r)} (${r})`;
+  const FOLDER_RULE = (r) => r === 'top-dir-2' || r.startsWith('adaptive-dir');
+  const RULE_ORDER = (r) => ['maintainers-section', 'adaptive-dir', 'maintainers-list', 'top-dir-2', 'pilone-meirelles-2026']
+    .findIndex((p) => r.startsWith(p));
   const ATTR_LABEL = {
     'cregit-tokens': 'tokens (cregit-tokens)',
     'git-blame-lines-c100': 'lines, git blame -C100',
     'git-blame-lines-plain': 'lines, plain git blame',
   };
   const attrLabel = (a) => ATTR_LABEL[a] || a;
-  const ruleLabel = (r) => (RULE_LABEL[r] ? `${RULE_LABEL[r]} (${r})` : r);
   const expLabel = (e) => {
     if (!e) return '';
     if (e.startsWith('share ')) return `share rule, τ = ${e.slice(6)}`;
@@ -86,85 +97,224 @@
     ['Team', 'PF 3 to 5', '--pf-team', null],
     ['Community', 'PF more than 5', '--pf-community', null],
   ];
+  const KW = 'kernel-wide (all files)';
 
   const VIEWS = [
-    { id: 'overview', title: 'Overview', group: 'Data' },
-    { id: 'subsystems', title: 'Subsystems', group: 'Data', settings: true },
-    { id: 'person-firm', title: 'Person vs firm', group: 'Data', settings: true },
-    { id: 'heat-tree', title: 'Heat tree', group: 'Data', settings: true, noRule: true },
-    { id: 'curves', title: 'Concentration curves', group: 'Data', settings: true },
-    { id: 'measures', title: 'Concentration measures', group: 'Data', settings: true },
-    { id: 'orgs', title: 'Organizations', group: 'Data', settings: true, noRule: true },
-    { id: 'expert', title: 'Expert rule', group: 'Data', settings: true },
+    { id: 'overview', title: 'Overview', group: 'Selection' },
+    { id: 'subsystem', title: 'Subsystem', group: 'Selection' },
+    { id: 'measures', title: 'Measures', group: 'Selection' },
+    { id: 'heat-tree', title: 'Heat tree', group: 'Selection' },
+    { id: 'orgs', title: 'Organizations', group: 'Selection' },
+    { id: 'patchflow', title: 'Patch flow', group: 'Selection' },
+    { id: 'expert', title: 'Expert rule', group: 'Selection' },
     { id: 'method', title: 'Method', group: 'Reference' },
     { id: 'limits', title: 'Limitations', group: 'Reference' },
     { id: 'glossary', title: 'Glossary', group: 'Reference' },
   ];
-  VIEWS[0].settings = true;
 
   // ---------- data access ----------
-  const R = () => B.releases.find((r) => r.tag === S.rel) || B.releases[0];
+  const relOf = (tag) => B.releases.find((r) => r.tag === tag) || null;
+  const R = () => relOf(S.rel) || B.releases[0];
   const meta = () => R().meta;
   const comboKey = () => [S.attr, S.ident, S.aff].join('|');
   const subKey = (rule = S.rule) => [S.attr, S.ident, S.aff, rule].join('|');
   const defaultExp = () => `${meta().default_expert.rule} ${meta().default_expert.tau}`;
-  const sweepFor = (rule = S.rule) => R().expert_sweep[subKey(rule)] || null;
+  const sweepFor = (rel = R(), rule = S.rule) => rel.expert_sweep[subKey(rule)] || null;
   const expOptions = () => { const s = sweepFor(); return s ? s.experts : [defaultExp()]; };
-  const ADAPT = (name) => (B.text.adapters[name] || name);
+  const ADAPT = (name) => (B.text.adapters[name] || (name.startsWith('adaptive-dir') ? B.text.adapters['adaptive-dir'] : null) || name);
+  const namesOf = (rel = R(), rule = S.rule) => rel.names[rule] || [];
+  const firmName = (rel, i) => { const id = rel.firm_ids[i]; return (rel.firm_labels && rel.firm_labels[id]) || id; };
+  const firmLabel = (rel, id) => (rel.firm_labels && rel.firm_labels[id]) || id;
 
-  function rows(rule = S.rule, exp = S.exp) {
-    const key = `${S.rel}#${subKey(rule)}#${exp}`;
+  function rowsOf(rel = R(), rule = S.rule, exp = S.exp) {
+    const key = `rows#${rel.tag}#${subKey(rule)}#${exp}`;
     if (cache.has(key)) return cache.get(key);
-    const t = R().subsystems[subKey(rule)];
-    if (!t) return [];
-    const cols = Object.keys(t);
-    const sw = sweepFor(rule);
-    const ei = sw && exp !== defaultExp() ? sw.experts.indexOf(exp) : -1;
+    const t = rel.subsystems[subKey(rule)];
+    const names = namesOf(rel, rule);
     const out = [];
-    for (let i = 0; i < t.name.length; i++) {
-      const o = { i };
-      for (const c of cols) o[c] = t[c][i];
-      if (ei >= 0) {
-        o.p_tf = sw.p_tf[ei][i];
-        o.f_tf = sw.f_tf[ei][i];
-        o.ratio = o.f_tf ? o.p_tf / o.f_tf : null;
-        o.log2_ratio = o.f_tf && o.p_tf ? Math.log2(o.p_tf / o.f_tf) : null;
-        o.reversed = !!(o.f_tf && isNum(o.p_tf) && o.p_tf < o.f_tf);
+    if (t) {
+      const cols = Object.keys(t);
+      const sw = sweepFor(rel, rule);
+      const ei = sw && exp !== `${rel.meta.default_expert.rule} ${rel.meta.default_expert.tau}` ? sw.experts.indexOf(exp) : -1;
+      for (let i = 0; i < names.length; i++) {
+        if (!isNum(t.units[i])) continue;
+        const r = { i, name: names[i] };
+        for (const c of cols) r[c] = t[c][i];
+        if (ei >= 0) { r.p_tf = sw.p_tf[ei][i]; r.f_tf = sw.f_tf[ei][i]; }
+        r.ratio = r.f_tf ? r.p_tf / r.f_tf : null;
+        r.log2_ratio = r.f_tf && r.p_tf ? Math.log2(r.p_tf / r.f_tf) : null;
+        r.reversed = !!(r.f_tf && isNum(r.p_tf) && r.p_tf < r.f_tf);
+        out.push(r);
       }
-      out.push(o);
     }
     cache.set(key, out);
     return out;
   }
-  const subRows = (rule) => rows(rule).filter((r) => r.name !== '(all)');
-  const kernelRow = (rule) => rows(rule).find((r) => r.name === '(all)');
-  const byName = (name, rule) => rows(rule).find((r) => r.name === name);
-  const personCurve = (name) => ((R().person_curves[[S.attr, S.ident, S.rule].join('|')] || {})[name]) || null;
-  const firmCurve = (name) => ((R().firm_curves[subKey()] || {})[name]) || null;
+  const rows = () => rowsOf();
+  function kernelOf(rel = R(), rule = S.rule) {
+    const k = rel.kernel[subKey(rule)];
+    if (!k) return null;
+    const r = Object.assign({ name: '(all)' }, k);
+    const sw = sweepFor(rel, rule);
+    if (sw && S.exp !== defaultExp()) {
+      const kr = rel.expert_kernel.filter((x) => x.attribution === S.attr && x.identity === S.ident && x.affiliation === S.aff &&
+        `${x.expert_rule}${x.tau != null ? ' ' + x.tau : ''}` === S.exp);
+      for (const x of kr) { if (x.layer === 'person') r.p_tf = x.truck_factor; else r.f_tf = x.truck_factor; }
+    }
+    r.ratio = r.f_tf ? r.p_tf / r.f_tf : null;
+    r.log2_ratio = r.f_tf && r.p_tf ? Math.log2(r.p_tf / r.f_tf) : null;
+    r.reversed = !!(r.f_tf && isNum(r.p_tf) && r.p_tf < r.f_tf);
+    return r;
+  }
+  const kernelRow = () => kernelOf();
+  const rowByName = (name, rel = R(), rule = S.rule) => rowsOf(rel, rule).find((r) => r.name === name) || null;
+  const firmsOf = (i, rel = R()) => ((rel.firm_units[subKey()] || [])[i]) || [];
+  const hasFirmUnits = (rel = R()) => !!rel.firm_units[subKey()];
+  // Person curves come from the bundle; firm curves from the firm units of the subsystem.
+  function curveOf(layer, i, rel = R()) {
+    if (layer === 'person') return ((rel.person_curves[[S.attr, S.ident, S.rule].join('|')] || {})[i === -1 ? 'all' : String(i)]) || null;
+    const a = i >= 0 ? firmsOf(i, rel) : [];
+    if (!a.length) return null;
+    const n = a.length / 2;
+    let tot = 0;
+    for (let j = 1; j < a.length; j += 2) tot += a[j];
+    const k = [], s = [];
+    let cum = 0;
+    for (let r = 1; r <= n; r++) {
+      cum += a[2 * r - 1];
+      if (r <= 10 || r === n || Math.floor(Math.log(r) / Math.log(n) * 50) !== Math.floor(Math.log(r - 1) / Math.log(n) * 50)) { k.push(r); s.push(Math.round(cum / tot * 10000)); }
+    }
+    return { n, k, s };
+  }
 
-  function exampleRow(list) {
-    const pref = { 'maintainers-list': 'netdev@vger.kernel.org', 'maintainers-section': 'NETWORKING DRIVERS', 'top-dir-2': 'drivers/net' };
-    const sel = S.sub && list.find((r) => r.name === S.sub);
-    if (sel) return sel;
-    const p = list.find((r) => r.name === pref[S.rule]);
-    if (p) return p;
-    return [...list].sort((a, b) => b.units - a.units)[0];
+  // ---------- the selection (included subsystems) ----------
+  // S.sel: '' = all included; 'i:<ranges>' = only these; 'x:<ranges>' = all but these. Ranges are
+  // indices into names[rule] of the release, e.g. 0-4.9.12-40.
+  const encRanges = (idx) => {
+    const a = [...idx].sort((x, y) => x - y), out = [];
+    for (let j = 0; j < a.length; j++) {
+      let k = j;
+      while (k + 1 < a.length && a[k + 1] === a[k] + 1) k++;
+      out.push(k > j ? `${a[j]}-${a[k]}` : String(a[j]));
+      j = k;
+    }
+    return out.join('.');
+  };
+  const decRanges = (s, n) => {
+    const out = new Set();
+    for (const part of String(s || '').split('.')) {
+      if (!part) continue;
+      const m = part.match(/^(\d+)(?:-(\d+))?$/);
+      if (!m) continue;
+      const lo = +m[1], hi = Math.min(n - 1, m[2] != null ? +m[2] : lo);
+      for (let i = lo; i <= hi; i++) out.add(i);
+    }
+    return out;
+  };
+  function present() {
+    const key = `present#${S.rel}#${subKey()}`;
+    if (!cache.has(key)) cache.set(key, new Set(rows().map((r) => r.i)));
+    return cache.get(key);
+  }
+  function included() {
+    const key = `inc#${S.rel}#${subKey()}#${S.sel}`;
+    if (cache.has(key)) return cache.get(key);
+    const all = present();
+    let out;
+    if (!S.sel) out = new Set(all);
+    else {
+      const n = namesOf().length;
+      const set = decRanges(S.sel.slice(2), n);
+      out = S.sel.startsWith('i:') ? new Set([...set].filter((i) => all.has(i))) : new Set([...all].filter((i) => !set.has(i)));
+    }
+    cache.set(key, out);
+    return out;
+  }
+  function selFrom(inc) {
+    const all = present();
+    const ex = [...all].filter((i) => !inc.has(i));
+    if (!ex.length) return '';
+    if (inc.size <= ex.length) return 'i:' + encRanges(inc);
+    return 'x:' + encRanges(ex);
+  }
+  const incRows = () => { const inc = included(); return rows().filter((r) => inc.has(r.i)); };
+  function setIncluded(inc) { go({ sel: selFrom(inc) }, false); }
+
+  function selectionAgg() {
+    const key = `agg#${S.rel}#${subKey()}#${S.sel}#${S.exp}`;
+    if (cache.has(key)) return cache.get(key);
+    const list = incRows();
+    const units = sum(list.map((r) => r.units)), files = sum(list.map((r) => r.files)), fUnits = sum(list.map((r) => r.f_units));
+    const noFirm = !hasFirmUnits();
+    const firm = new Map();
+    for (const r of list) {
+      const a = firmsOf(r.i);
+      for (let j = 0; j < a.length; j += 2) firm.set(a[j], (firm.get(a[j]) || 0) + a[j + 1]);
+    }
+    const tot = sum([...firm.values()]);
+    const ranked = [...firm.entries()].sort((a, b) => b[1] - a[1]);
+    const shares = ranked.map(([, u]) => u / (tot || 1));
+    const hhi = tot && !noFirm ? sum(shares.map((s) => s * s)) : null;
+    const cr = (k) => (tot ? sum(shares.slice(0, k)) : null);
+    let half = 0, ef = 0;
+    for (const s of shares) { if (half >= 0.5) break; half += s; ef++; }
+    const pseudo = {};
+    for (const [k] of PSEUDO) pseudo[k] = units ? sum(list.map((r) => (r[k] || 0) * r.units)) / units : null;
+    const out = { n: list.length, total: present().size, units, files, fUnits, coverage: units ? fUnits / units : null,
+      firms: ranked.length, firmUnits: tot, hhi, neff: hhi ? 1 / hhi : null, cr1: cr(1), cr4: cr(4), cr10: cr(10), ef: tot ? ef : null,
+      ranked, pseudo, list, noFirm };
+    cache.set(key, out);
+    return out;
+  }
+  const overlapNote = () => {
+    const o = (R().overlap || {})[S.rule];
+    if (!o) return '';
+    if (!o.multi_files) return `Under ${S.rule}, each file is in at most one subsystem, so the sums count each file once.` +
+      (o.no_subsystem_files ? ` ${fInt(o.no_subsystem_files)} files are in no subsystem of this rule.` : '');
+    return `Under ${S.rule}, ${fInt(o.multi_files)} of ${fInt(o.files)} files (${fPct(o.multi_units_share)} of their units, ${o.attribution}) are in more than one subsystem. A sum over subsystems counts such a file once for each of its subsystems.`;
+  };
+
+  // ---------- history bundle (decoded on demand) ----------
+  async function decodeB64(b64) {
+    const bin = Uint8Array.from(atob(b64.trim()), (c) => c.charCodeAt(0));
+    const stream = new Blob([bin]).stream().pipeThrough(new DecompressionStream('gzip'));
+    return JSON.parse(await new Response(stream).text());
+  }
+  function historyOf(tag) {
+    if (!HIST.has(tag)) {
+      const node = [...document.querySelectorAll('script.kota-history')].find((s) => s.dataset.tag === tag);
+      HIST.set(tag, node ? decodeB64(node.textContent) : Promise.resolve(null));
+    }
+    return HIST.get(tag);
+  }
+  function histRows(h, view, key, i) {
+    const t = h && h[view] && h[view][key];
+    if (!t) return null;
+    const cols = Object.keys(t), out = [];
+    for (let j = 0; j < t.i.length; j++) {
+      if (t.i[j] !== i) continue;
+      const r = {};
+      for (const c of cols) r[c] = t[c][j];
+      out.push(r);
+    }
+    return out;
   }
 
   // ---------- state and URL ----------
   const DEFAULTS = {
-    view: 'overview', rel: '', attr: '', ident: '', aff: '', rule: '', exp: '', q: '', min: '0', comm: '',
-    sort: 'units', dir: 'desc', sub: '', subs: [], xs: 'log', root: '/', lv: '2', col: 'firm', tiles: '60',
-    base: 'firm', zoom: '10', meas: 'hhi', org: '', om: 'commits', layer: 'person', lim: '',
+    view: 'overview', rel: '', attr: '', ident: '', aff: '', rule: '', exp: '', sel: '', q: '', min: '0',
+    sort: 'units', dir: 'desc', sub: '', xs: 'linear', meas: 'hhi', root: '/', lv: '2', col: 'firm', tiles: '60',
+    base: 'firm', zoom: '10', org: '', om: 'commits', layer: 'person', lim: '', open: '', tr: 'Reviewed-by',
   };
-  const ALWAYS = ['view', 'rel', 'attr', 'ident', 'aff', 'rule', 'exp'];
+  const ALWAYS = ['view', 'rel', 'attr', 'ident', 'aff', 'rule'];
   const pick = (v, allowed, ...pref) => {
     if (allowed.includes(v)) return v;
     for (const p of pref) if (allowed.includes(p)) return p;
     return allowed[0] || '';
   };
   const SORT_KEYS = ['name', 'units', 'files', 'p_holders', 'f_holders', 'p_tf', 'f_tf', 'ratio', 'log2_ratio', 'reversed',
-    'pony', 'f_ef', 'coverage', 'p_hhi', 'f_hhi', 'p_gini', 'f_gini', 'overlap'];
+    'pony', 'f_ef', 'coverage', 'p_hhi', 'f_hhi', 'f_eff', 'f_cr1', 'top_firm'];
+  const rulesOf = (rel = R()) => rel.rules.filter((r) => rel.subsystems[subKey(r)]).sort((a, b) => RULE_ORDER(a) - RULE_ORDER(b) || a.localeCompare(b));
 
   function validate() {
     S.view = pick(S.view, VIEWS.map((v) => v.id));
@@ -173,18 +323,17 @@
     S.attr = pick(S.attr, uniq(combos.map((c) => c.attribution)), 'cregit-tokens');
     S.ident = pick(S.ident, uniq(combos.filter((c) => c.attribution === S.attr).map((c) => c.identity)), 'cregit-unify');
     S.aff = pick(S.aff, uniq(combos.filter((c) => c.attribution === S.attr && c.identity === S.ident).map((c) => c.affiliation)), 'orgdb-4.9');
-    S.rule = pick(S.rule, R().rules.filter((r) => R().subsystems[subKey(r)]), 'maintainers-section');
+    S.rule = pick(S.rule, rulesOf(), 'maintainers-section');
     S.exp = pick(S.exp, expOptions(), defaultExp());
+    if (!/^([ix]:[0-9.\-]*)?$/.test(S.sel || '')) S.sel = '';
     S.q = String(S.q || '').slice(0, 200);
     S.min = String(Math.max(0, parseInt(S.min, 10) || 0));
-    S.comm = R().community_map[S.comm] ? S.comm : '';
-    if (S.rule !== 'maintainers-section') S.comm = '';
     S.sort = pick(S.sort, SORT_KEYS, 'units');
     S.dir = pick(S.dir, ['desc', 'asc']);
-    const names = new Set(rows().map((r) => r.name));
-    S.sub = names.has(S.sub) && S.sub !== '(all)' ? S.sub : '';
-    S.subs = uniq((Array.isArray(S.subs) ? S.subs : []).filter((n) => names.has(n))).slice(0, 8);
-    S.xs = pick(S.xs, ['log', 'linear']);
+    const names = namesOf();
+    if (S.sub && !names.includes(S.sub)) S.sub = '';
+    S.xs = pick(S.xs, ['linear', 'log']);
+    S.meas = pick(S.meas, ['hhi', 'eff', 'gini', 'cr1', 'cr4', 'cr10', 'tf', 'pf']);
     const tree = R().tree[comboKey()];
     S.root = tree && tree.node.includes(S.root) ? S.root : '/';
     S.lv = pick(S.lv, ['2', '1']);
@@ -192,28 +341,23 @@
     S.tiles = String(Math.min(120, Math.max(10, parseInt(S.tiles, 10) || 60)));
     S.base = pick(S.base, ['firm', 'all']);
     S.zoom = String(Math.min(10, Math.max(1, parseFloat(S.zoom) || 10)));
-    S.meas = pick(S.meas, ['hhi', 'gini', 'eff', 'cr1', 'cr4', 'cr10']);
-    const orgs = orgTables();
-    S.org = orgs && orgs.org_summary.org_id.includes(S.org) ? S.org : '';
+    S.org = /^[\w.\-]{1,80}$/.test(S.org || '') ? S.org : '';
     S.om = pick(S.om, ['commits', 'persons', 'files']);
     S.layer = pick(S.layer, ['person', 'firm']);
     S.lim = /^\d{1,3}$/.test(S.lim) ? S.lim : '';
+    S.open = S.open === '1' ? '1' : '';
+    S.tr = /^[A-Za-z-]{1,30}$/.test(S.tr) ? S.tr : 'Reviewed-by';
   }
-
   function readHash() {
     let p;
     try { p = new URLSearchParams(location.hash.slice(1)); } catch (e) { p = new URLSearchParams(); }
-    for (const k of Object.keys(DEFAULTS)) {
-      if (k === 'subs') S.subs = p.getAll('subs');
-      else S[k] = p.has(k) ? p.get(k) : DEFAULTS[k];
-    }
+    for (const k of Object.keys(DEFAULTS)) S[k] = p.has(k) ? p.get(k) : DEFAULTS[k];
     validate();
   }
   function makeHash(over) {
     const st = Object.assign({}, S, over || {});
     const p = new URLSearchParams();
     for (const k of Object.keys(DEFAULTS)) {
-      if (k === 'subs') { for (const n of st.subs || []) p.append('subs', n); continue; }
       const v = st[k];
       if (v == null || v === '') continue;
       if (!ALWAYS.includes(k) && String(v) === String(DEFAULTS[k])) continue;
@@ -222,8 +366,29 @@
     return p.toString();
   }
   const linkTo = (over) => '#' + makeHash(over);
+  // A change of release, rule, attribution or affiliation keeps the included subsystems by name.
+  function carrySelection(over) {
+    const moves = ['rel', 'rule', 'attr', 'ident', 'aff'].some((k) => k in over && over[k] !== S[k]);
+    if (!moves || 'sel' in over || !S.sel) return over;
+    const oldNames = namesOf(), inc = included();
+    const keepNames = new Set([...inc].map((i) => oldNames[i]));
+    const sameRule = !('rule' in over) || over.rule === S.rule;
+    const next = Object.assign({}, S, over);
+    if (!sameRule) return Object.assign({}, over, { sel: '' });
+    const rel = relOf(next.rel) || R();
+    const newNames = rel.names[next.rule] || [];
+    const keys = [next.attr, next.ident, next.aff, next.rule].join('|');
+    const t = rel.subsystems[keys];
+    const all = new Set();
+    if (t) newNames.forEach((n, i) => { if (isNum(t.units[i])) all.add(i); });
+    const inc2 = new Set([...all].filter((i) => keepNames.has(newNames[i])));
+    const ex = [...all].filter((i) => !inc2.has(i));
+    const sel = !ex.length ? '' : inc2.size <= ex.length ? 'i:' + encRanges(inc2) : 'x:' + encRanges(ex);
+    return Object.assign({}, over, { sel });
+  }
   function go(over, push = true) {
-    const viewChange = over && over.view && over.view !== S.view;
+    over = carrySelection(over || {});
+    const viewChange = over.view && over.view !== S.view;
     Object.assign(S, over);
     validate();
     const h = makeHash();
@@ -270,7 +435,7 @@
   const para = (t) => {
     if (!Array.isArray(t)) return el('p', null, t);
     const f = document.createDocumentFragment();
-    f.append(...t.map((x) => el('p', null, x)));
+    f.append(...t.filter(Boolean).map((x) => el('p', null, x)));
     return f;
   };
   function computedCommon(o = {}) {
@@ -281,11 +446,17 @@
       `Persons: ${ADAPT(S.ident)}. Firms: ${ADAPT(S.aff)}.`,
     ];
     if (!o.noRule) out.push(`Subsystems: ${S.rule}: ${ADAPT(S.rule)}.`);
+    if (!o.noSel) out.push(selSentence());
     if (!o.noExpert) {
       out.push(`Experts: ${expLabel(S.exp)}. The truck factor breaks ties by units (more units first), then by holder id (tie rule: ${(m.tie_break || []).join(', ')}).`);
     }
     if (!o.noSource) out.push(`Source: the ${m.sources.label} of KOTA (${m.sources.metrics.length} metrics tables, ${m.sources.holders.length} holders tables).`);
     return out;
+  }
+  function selSentence() {
+    const a = selectionAgg();
+    return a.n === a.total ? `Selection: all ${fInt(a.total)} subsystems of the rule are included.`
+      : `Selection: ${fInt(a.n)} of ${fInt(a.total)} subsystems are included (${S.sel.startsWith('x:') ? 'some excluded' : 'a chosen set'}).`;
   }
   function limitLinks(nums) {
     const items = B.text.limitations;
@@ -298,7 +469,7 @@
     return el('div', { class: 'notes' },
       el('section', null, el('h3', { text: 'What it shows' }), para(o.shows)),
       el('section', null, el('h3', { text: 'How to read it' }), para(o.read)),
-      el('section', null, el('h3', { text: 'How it was computed' }), el('ul', null, o.computed.map((x) => el('li', null, x)))),
+      el('section', null, el('h3', { text: 'How it was computed' }), el('ul', null, o.computed.filter(Boolean).map((x) => el('li', null, x)))),
       el('section', { class: 'limits' }, el('h3', { text: 'Limits that apply' }), o.limits && o.limits.length ? limitLinks(o.limits) : el('p', { text: 'No special limits.' })));
   }
   const tile = (v, k, cls) => el('div', { class: 'tile' + (cls ? ' ' + cls : '') }, el('div', { class: 'v' }, v), el('div', { class: 'k' }, k));
@@ -324,184 +495,219 @@
       options.map(([v, t]) => el('option', { value: v, selected: v === S[key] ? true : null }, t)));
     return el('label', { class: 'ctl', title: opts.title || null }, label, s);
   }
-  function minCtl() {
-    const inp = el('input', { type: 'number', min: 0, step: 1000, value: S.min, inputmode: 'numeric', style: 'width:9em' });
-    inp.addEventListener('change', () => go({ min: inp.value }, false));
-    return el('label', { class: 'ctl' }, 'Minimum size (units)', inp);
-  }
-  function subsetPicker(withCurvesOnly) {
-    const names = subRows().filter((r) => !withCurvesOnly || personCurve(r.name)).map((r) => r.name);
-    const listId = 'subnames-' + S.rule.replace(/\W/g, '');
-    const dl = el('datalist', { id: listId }, ['(all)', ...names].map((n) => el('option', { value: n })));
-    const inp = el('input', { type: 'text', list: listId, placeholder: 'Type a subsystem name', style: 'width:min(28em,100%)', 'aria-label': 'Add a subsystem' });
-    const add = () => {
-      const v = inp.value.trim();
-      if (v && (v === '(all)' || names.includes(v)) && !S.subs.includes(v)) go({ subs: [...S.subs, v].slice(0, 8) });
-    };
-    inp.addEventListener('change', add);
-    inp.addEventListener('keydown', (e) => { if (e.key === 'Enter') add(); });
-    return el('div', null,
-      el('label', { class: 'ctl' }, `Subsystems (up to 8${withCurvesOnly ? `; curves exist for subsystems with at least ${fInt(R().curve_floor)} units` : ''})`, inp), dl,
-      el('div', { class: 'chips' }, S.subs.map((n) => el('span', { class: 'chip' }, n, el('button', { type: 'button', 'aria-label': `Remove ${n}`, onclick: () => go({ subs: S.subs.filter((x) => x !== n) }) }, '×')))));
-  }
-  function chosenSubs() {
-    if (S.subs.length) return S.subs;
-    const ex = exampleRow(subRows().filter((r) => personCurve(r.name)));
-    return ['(all)', ex ? ex.name : null].filter(Boolean);
+  function slider(label, key, min, max, step, suffix = '') {
+    const r = el('input', { type: 'range', min, max, step, value: S[key], 'aria-label': label });
+    const out = el('output', null, S[key] + suffix);
+    r.addEventListener('input', () => { out.textContent = r.value + suffix; });
+    r.addEventListener('change', () => go({ [key]: r.value }, false));
+    return el('label', { class: 'ctl' }, label, el('span', { style: 'display:flex;gap:8px;align-items:center' }, r, out));
   }
   const placeholder = (title, text) => el('div', { class: 'placeholder' }, el('h3', { text: title }), para(text));
+  const subLink = (name, text) => el('a', { href: linkTo({ view: 'subsystem', sub: name }), target: '_self' }, text || name);
+
+  // ---------- the global selection panel ----------
+  const SEL_SHOW = 400;
+  function renderSettings() {
+    const box = document.getElementById('settings');
+    box.replaceChildren();
+    const v = VIEWS.find((x) => x.id === S.view);
+    if (v.group === 'Reference' && S.view !== 'method') {
+      box.append(el('p', { class: 'small muted' }, `Release ${R().tag}. The reference pages do not use the selection.`));
+      return;
+    }
+    const combos = R().combos;
+    const idents = uniq(combos.filter((c) => c.attribution === S.attr).map((c) => c.identity));
+    box.append(el('div', { class: 'selrow' },
+      B.releases.length > 1 ? selectCtl('Release', 'rel', B.releases.map((r) => [r.tag, r.tag])) : null,
+      selectCtl('Attribution', 'attr', uniq(combos.map((c) => c.attribution)).map((a) => [a, attrLabel(a)])),
+      idents.length > 1 ? selectCtl('Identity', 'ident', idents.map((a) => [a, a])) : null,
+      selectCtl('Affiliation', 'aff', uniq(combos.filter((c) => c.attribution === S.attr && c.identity === S.ident).map((c) => c.affiliation)).map((a) => [a, a])),
+      selectCtl('Subsystem rule', 'rule', rulesOf().map((r) => [r, ruleLabel(r)])),
+      selectCtl('Expert rule', 'exp', expOptions().map((e) => [e, expLabel(e)]), { title: 'The expert rule changes the truck factors only.' })));
+    box.append(subsetPanel());
+  }
+  function subsetPanel() {
+    const all = rows(), inc = included(), a = selectionAgg();
+    const det = el('details', { class: 'subset', open: S.open ? true : null });
+    det.addEventListener('toggle', () => { if ((det.open ? '1' : '') !== S.open) { S.open = det.open ? '1' : ''; history.replaceState(null, '', '#' + makeHash()); if (det.open) fill(); } });
+    const exNames = all.filter((r) => !inc.has(r.i)).map((r) => r.name);
+    const incNames = all.filter((r) => inc.has(r.i)).map((r) => r.name);
+    const short = (list, w) => {
+      const head = list.slice(0, 4).join(' · ');
+      return `${w} (${fInt(list.length)}): ${head}${list.length > 4 ? ` · and ${fInt(list.length - 4)} more` : ''}`;
+    };
+    const summaryText = a.n === a.total ? `all ${fInt(a.total)} subsystems`
+      : `${fInt(a.n)} of ${fInt(a.total)} subsystems (${fPct(a.units / (sum(all.map((r) => r.units)) || 1))} of the summed units)`;
+    det.append(el('summary', null, el('strong', null, 'Subsystems in the selection: '), summaryText, ' · ',
+      el('span', { class: 'small muted' }, a.n === a.total ? 'select to include or exclude subsystems'
+        : (exNames.length <= incNames.length ? short(exNames, 'excluded') : short(incNames, 'included')))));
+    const body = el('div', { class: 'subset-body' });
+    det.append(body);
+    function fill() {
+      body.replaceChildren();
+      const q = S.q.toLowerCase(), min = +S.min;
+      const shown = all.filter((r) => r.units >= min && (!q || r.name.toLowerCase().includes(q)));
+      shown.sort((x, y) => y.units - x.units);
+      const search = el('input', { type: 'search', value: S.q, placeholder: 'Part of a name', 'aria-label': 'Search subsystems' });
+      search.addEventListener('input', debounce(() => { S.q = search.value; history.replaceState(null, '', '#' + makeHash()); fill(); search.focus(); }, 250));
+      const minIn = el('input', { type: 'number', min: 0, step: 1000, value: S.min, inputmode: 'numeric', style: 'width:9em', 'aria-label': 'Minimum size in units' });
+      minIn.addEventListener('change', () => { S.min = String(Math.max(0, parseInt(minIn.value, 10) || 0)); history.replaceState(null, '', '#' + makeHash()); fill(); });
+      const shownSet = new Set(shown.map((r) => r.i));
+      body.append(el('div', { class: 'controls' },
+        el('label', { class: 'ctl' }, 'Search', search),
+        el('label', { class: 'ctl' }, 'Minimum size (units)', minIn),
+        el('div', { class: 'ctl' }, el('span', { class: 'muted small' }, 'All subsystems'), el('div', { class: 'btns' },
+          el('button', { type: 'button', onclick: () => setIncluded(new Set(present())) }, 'Include all'),
+          el('button', { type: 'button', onclick: () => setIncluded(new Set()) }, 'Exclude all'))),
+        el('div', { class: 'ctl' }, el('span', { class: 'muted small' }, `The ${fInt(shown.length)} shown`), el('div', { class: 'btns' },
+          el('button', { type: 'button', onclick: () => setIncluded(new Set([...inc, ...shownSet])) }, 'Include shown'),
+          el('button', { type: 'button', onclick: () => setIncluded(new Set([...inc].filter((i) => !shownSet.has(i)))) }, 'Exclude shown'),
+          el('button', { type: 'button', onclick: () => setIncluded(new Set(shownSet)) }, 'Only the shown')))));
+      const list = el('ul', { class: 'checks', 'aria-label': 'Subsystems' });
+      for (const r of shown.slice(0, SEL_SHOW)) {
+        const cb = el('input', { type: 'checkbox', checked: inc.has(r.i) ? true : null });
+        cb.addEventListener('change', () => { const s = new Set(inc); if (cb.checked) s.add(r.i); else s.delete(r.i); setIncluded(s); });
+        list.append(el('li', null, el('label', null, cb, ' ', el('span', { class: 'nm' }, r.name), el('span', { class: 'u' }, fBig(r.units)))));
+      }
+      body.append(list,
+        el('p', { class: 'caption' }, `${fInt(shown.length)} subsystems match the search and the size filter` +
+          (shown.length > SEL_SHOW ? `; the ${SEL_SHOW} largest are in the list. “Include shown”, “Exclude shown” and “Only the shown” act on all ${fInt(shown.length)}.` : '.') +
+          ' Each check box includes or excludes one subsystem. The selection is in the address of the page, so a link keeps it.'));
+    }
+    if (S.open) fill();
+    return det;
+  }
 
   // ---------- views ----------
   const V = {};
 
-  V.overview = (root) => {
-    const k = kernelRow();
-    const m = meta();
-    const orgStats = R().orgs && R().orgs.stats;
-    root.append(el('h1', { text: 'Overview' }),
-      el('p', { class: 'lede' }, 'KOTA measures how the knowledge of the Linux kernel source code is concentrated in persons and in firms. ',
-        'It counts the units of code that are alive at one release tag, gives each unit to the person who wrote it and to the firm of that person, ',
-        'and computes concentration measures per subsystem on two layers: the person layer and the firm layer.'),
-      el('h2', { text: 'Data scope' }),
-      el('div', { class: 'tiles' },
-        tile(R().tag, 'release tag'),
-        tile(m.commit ? m.commit.slice(0, 12) : '–', 'commit', 'mono-v'),
-        orgStats && orgStats.tag_time ? tile(orgStats.tag_time.slice(0, 10), 'tag date') : null,
-        tile(fInt(k && k.files), 'files with units'),
-        tile(fBig(k && k.units), `units (${S.attr})`),
-        tile(fInt(k && k.p_holders), 'persons'),
-        tile(fInt(k && k.f_holders), 'firms'),
-        R().rules.map((r) => tile(fInt(subRows(r).length), `subsystems: ${RULE_LABEL[r] || r}`))),
-      el('h2', { text: 'Kernel-wide values' }),
-      el('p', { class: 'caption' }, `The whole kernel as one subsystem, with the settings above (${expLabel(S.exp)}).`),
-      el('div', { class: 'tiles' },
-        tile(fInt(k && k.p_tf), 'person-TF'), tile(fInt(k && k.f_tf), 'firm-TF'),
-        tile(fNum(k && k.ratio, 1), 'ratio (person-TF / firm-TF)'), tile(fNum(k && k.log2_ratio, 2), 'log2 ratio'),
-        tile(fInt(k && k.pony), 'Pony Factor (persons)'), tile(fInt(k && k.f_ef), 'Elephant Factor (firms)'),
-        tile(fPct(k && k.coverage), 'firm coverage'),
-        tile(fNum(k && k.p_hhi, 4), 'person HHI'), tile(fNum(k && k.f_hhi, 4), 'firm HHI'),
-        tile(fNum(k && k.p_gini, 3), 'person Gini'), tile(fNum(k && k.f_gini, 3), 'firm Gini')));
-    const comboRows = R().combos.map((c) => {
-      const t = R().subsystems[[c.attribution, c.identity, c.affiliation, S.rule].join('|')];
-      if (!t) return null;
-      const i = t.name.indexOf('(all)');
-      const o = { combo: `${c.attribution} · ${c.identity} · ${c.affiliation}` };
-      for (const key of Object.keys(t)) o[key] = t[key][i];
-      return o;
-    }).filter(Boolean);
-    root.append(el('h3', { text: 'Kernel-wide values for each adapter combination (default expert rule)' }),
-      table([
-        { key: 'combo', label: 'attribution · identity · affiliation' },
-        { key: 'units', label: 'units', num: true, fmt: fInt }, { key: 'p_holders', label: 'persons', num: true, fmt: fInt },
-        { key: 'f_holders', label: 'firms', num: true, fmt: fInt }, { key: 'p_tf', label: 'person-TF', num: true, fmt: fInt },
-        { key: 'f_tf', label: 'firm-TF', num: true, fmt: fInt }, { key: 'ratio', label: 'ratio', num: true, fmt: (x) => fNum(x, 1) },
-        { key: 'log2_ratio', label: 'log2 ratio', num: true, fmt: (x) => fNum(x, 2) }, { key: 'pony', label: 'Pony F.', num: true, fmt: fInt },
-        { key: 'f_ef', label: 'Elephant F.', num: true, fmt: fInt }, { key: 'coverage', label: 'coverage', num: true, fmt: (x) => fPct(x) },
-      ], comboRows));
-    const src = m.sources;
-    root.append(el('h2', { text: 'The data in this file' }),
-      table([{ key: 's', label: 'section' }, { key: 'd', label: 'data' }, { key: 'p', label: 'source tables', cls: 'mono' }], [
-        { s: 'Subsystems, Person vs firm, Concentration curves and measures', d: `${src.label} of release ${R().tag}`, p: src.metrics.concat(src.holders).join(' · ') },
-        { s: 'Expert rule', d: src.sweep ? 'the expert-rule sweep' : 'not in this build', p: src.sweep || '–' },
-        { s: 'Heat tree', d: src.tree.length ? 'the tree tables' : 'not in this build', p: src.tree.join(' · ') || '–' },
-        { s: 'Subsystems (community drill-down)', d: src.community_map || 'not in this build', p: '–' },
-        { s: 'Subsystems (MAINTAINERS entries)', d: src.sections ? `the MAINTAINERS sections at ${R().tag}, with public maintainer and reviewer names` : 'not in this build', p: src.sections || '–' },
-        { s: 'Organizations', d: src.orgs ? 'the organization tables' : 'not in this build', p: (src.orgs || []).join(' · ') || '–' },
-      ]),
-      el('p', { class: 'caption' }, `File built ${B.built} by KOTA ${B.builder.kota_version} (commit ${(B.builder.kota_commit || '').slice(0, 12)}).`),
-      notes({
-        shows: 'The release, the scope of the data and the kernel-wide values of the main measures, with no comment.',
-        read: 'A tile gives one number and its name. The kernel-wide values treat the whole kernel as one subsystem. The table repeats the kernel-wide values for each combination of adapters in this file. Use the settings above to change the attribution, the identity, the affiliation, the subsystem rule and the expert rule. The Glossary defines each term.',
-        computed: computedCommon(),
-        limits: [1, 2, 5, 6, 8],
-      }));
-  };
-
-  const SUB_COLS = () => [
-    { key: 'name', label: 'subsystem', cls: 'name', cell: (r) => el('button', { class: 'link', type: 'button', onclick: () => go({ sub: r.name }) }, r.name) },
-    { key: 'units', label: 'units', num: true, fmt: fInt },
-    { key: 'files', label: 'files', num: true, fmt: fInt },
-    { key: 'p_holders', label: 'persons', num: true, fmt: fInt },
-    { key: 'f_holders', label: 'firms', num: true, fmt: fInt },
-    { key: 'p_tf', label: 'person-TF', num: true, fmt: fInt },
-    { key: 'f_tf', label: 'firm-TF', num: true, fmt: fInt },
-    { key: 'ratio', label: 'ratio', num: true, fmt: (x) => fNum(x, 2) },
-    { key: 'log2_ratio', label: 'log2 ratio', num: true, fmt: (x) => fNum(x, 2) },
-    { key: 'reversed', label: 'reversed', fmt: (x) => (x ? 'yes' : '') },
-    { key: 'pony', label: 'Pony F.', num: true, fmt: fInt, title: 'Pony Factor (persons)' },
-    { key: 'f_ef', label: 'Elephant F.', num: true, fmt: fInt, title: 'Elephant Factor (firms)' },
-    { key: 'coverage', label: 'coverage', num: true, fmt: (x) => fPct(x) },
-    { key: 'p_hhi', label: 'HHI p', num: true, fmt: (x) => fNum(x, 3) },
-    { key: 'f_hhi', label: 'HHI f', num: true, fmt: (x) => fNum(x, 3) },
-    { key: 'p_gini', label: 'Gini p', num: true, fmt: (x) => fNum(x, 3) },
-    { key: 'f_gini', label: 'Gini f', num: true, fmt: (x) => fNum(x, 3) },
-  ];
-  function filtered() {
-    const min = +S.min;
-    const q = S.q.toLowerCase();
-    let list = subRows().filter((r) => r.units >= min && (!q || r.name.toLowerCase().includes(q)));
-    if (S.comm) {
-      const m = new Map(R().community_map[S.comm].map(([s, u]) => [s, u]));
-      list = list.filter((r) => m.has(r.name)).map((r) => Object.assign({}, r, { overlap: m.get(r.name) }));
-    }
-    return list;
+  function topFirmName(r) {
+    const a = firmsOf(r.i);
+    return a.length ? firmName(R(), a[0]) : null;
   }
+  function topFirmShare(r) {
+    const a = firmsOf(r.i);
+    if (!a.length) return null;
+    let t = 0;
+    for (let j = 1; j < a.length; j += 2) t += a[j];
+    return t ? a[1] / t : null;
+  }
+
+  function selectionTiles(a, k) {
+    return el('div', null,
+      el('h2', { text: 'The selection' }),
+      el('div', { class: 'tiles' },
+        tile(`${fInt(a.n)} / ${fInt(a.total)}`, 'subsystems included'),
+        tile(fBig(a.units), 'units, summed'), tile(fInt(a.files), 'files, summed'),
+        tile(fPct(a.coverage), 'firm coverage'), tile(fInt(a.firms), 'firms with units'),
+        tile(fNum(a.hhi, 3), 'firm HHI'), tile(fNum(a.neff, 1), 'effective number of firms (1/HHI)'),
+        tile(fPct(a.cr1), 'firm CR1'), tile(fPct(a.cr4), 'firm CR4'), tile(fPct(a.cr10), 'firm CR10'),
+        tile(fInt(a.ef), 'Elephant Factor (firms)')),
+      el('p', { class: 'caption' }, 'These numbers come from the included subsystems: the units, files and firm units are sums, and the firm shares come from the units of each firm summed over the included subsystems. ' + overlapNote() +
+        (a.noFirm ? ` This file has no firm units per subsystem for ${S.attr} with ${S.aff}, so the firm shares of the selection are not available.` : '')),
+      el('h3', { text: KW }),
+      el('div', { class: 'tiles' },
+        tile(fInt(k && k.p_tf), 'person-TF'), tile(fInt(k && k.f_tf), 'firm-TF'), tile(fNum(k && k.ratio, 2), 'ratio'),
+        tile(fInt(k && k.pony), 'Pony Factor'), tile(fInt(k && k.f_ef), 'Elephant Factor (firms)'),
+        tile(fNum(k && k.p_hhi, 4), 'person HHI'), tile(fNum(k && k.p_eff, 0), 'effective persons'), tile(fBig(k && k.units), 'units')),
+      el('p', { class: 'caption' }, 'The truck factor, the Pony Factor and the person measures are not sums of subsystem values. They come from the kernel-wide row (all files) of the rule and do not change with the selection.'));
+  }
+
+  V.overview = (root) => {
+    const a = selectionAgg(), k = kernelRow();
+    root.append(el('h1', { text: 'Overview' }),
+      el('p', { class: 'lede' }, `The included subsystems of ${ruleLabel(S.rule)} at ${R().tag}: their measures, person-TF against firm-TF, and the distribution of the log2 ratio.`));
+    root.append(selectionTiles(a, k));
+    if (a.ranked.length) {
+      const top = a.ranked.slice(0, 10).map(([f, u], j) => ({ firm: firmName(R(), f), share: u / a.firmUnits, all: u / (a.units || 1), rank: j + 1 }));
+      const c = chartBox();
+      root.append(el('h3', { text: 'The 10 largest firms of the selection (share of the firm units of the selection)' }), c);
+      vl(c, { height: top.length * 22, data: { values: top }, mark: { type: 'bar', color: css('--firms'), cornerRadiusEnd: 2 },
+        encoding: { y: { field: 'firm', type: 'nominal', sort: null, title: null },
+          x: { field: 'share', type: 'quantitative', axis: { format: '.0%' }, title: 'share of the firm units of the selection' },
+          tooltip: [{ field: 'firm' }, { field: 'share', format: '.2%', title: 'share of firm units' }, { field: 'all', format: '.2%', title: 'share of all units' }] } });
+    }
+    // table
+    const list = sortRows(incRows().map((r) => Object.assign(r, { top_firm: topFirmName(r), top_share: topFirmShare(r) })));
+    root.append(el('h2', { text: `Subsystems of the selection (${fInt(list.length)})` }));
+    const cols = [
+      { key: 'name', label: 'subsystem', cls: 'name', cell: (r) => subLink(r.name) },
+      { key: 'units', label: 'units', num: true, fmt: fInt }, { key: 'files', label: 'files', num: true, fmt: fInt },
+      { key: 'p_holders', label: 'persons', num: true, fmt: fInt }, { key: 'f_holders', label: 'firms', num: true, fmt: fInt },
+      { key: 'p_tf', label: 'person-TF', num: true, fmt: fInt }, { key: 'f_tf', label: 'firm-TF', num: true, fmt: fInt },
+      { key: 'ratio', label: 'ratio', num: true, fmt: (x) => fNum(x) }, { key: 'log2_ratio', label: 'log2 ratio', num: true, fmt: (x) => fNum(x) },
+      { key: 'reversed', label: 'reversed', fmt: (x) => (x ? 'yes' : '') },
+      { key: 'pony', label: 'Pony Factor', num: true, fmt: fInt }, { key: 'f_ef', label: 'Elephant Factor', num: true, fmt: fInt },
+      { key: 'coverage', label: 'firm coverage', num: true, fmt: (x) => fPct(x) },
+      { key: 'f_hhi', label: 'firm HHI', num: true, fmt: (x) => fNum(x, 3) },
+      { key: 'f_cr1', label: 'firm CR1', num: true, fmt: (x) => fPct(x) },
+      { key: 'top_firm', label: 'largest firm', cell: (r) => r.top_firm ? `${r.top_firm} (${fPct(r.top_share, 0)})` : '–' },
+    ];
+    root.append(table(cols, list.slice(0, tableLimit), { sortable: true }));
+    if (list.length > tableLimit) root.append(el('p', { class: 'more' }, el('button', { type: 'button', onclick: () => { tableLimit += 200; render(); } }, `Show 200 more (${fInt(list.length - tableLimit)} not shown)`)));
+    // scatter
+    const log = S.xs === 'log';
+    const pts = list.filter((r) => isNum(r.p_tf) && isNum(r.f_tf) && (!log || (r.p_tf > 0 && r.f_tf > 0)));
+    const dropped = list.length - pts.length;
+    root.append(el('h2', { text: 'Person-TF against firm-TF' }), el('div', { class: 'controls' }, seg('Axes', 'xs', [['linear', 'linear'], ['log', 'log']])));
+    const c2 = chartBox('chart tall');
+    root.append(c2);
+    const mx = Math.max(2, ...pts.map((r) => Math.max(r.p_tf, r.f_tf)));
+    vl(c2, { height: 400, layer: [
+      { data: { values: [{ v: log ? 1 : 0 }, { v: mx }] }, mark: { type: 'line', strokeDash: [4, 4], color: css('--mute'), strokeWidth: 1 },
+        encoding: { x: { field: 'v', type: 'quantitative' }, y: { field: 'v', type: 'quantitative' } } },
+      { data: { values: pts }, mark: { type: 'circle', opacity: 0.75 },
+        encoding: { x: { field: 'f_tf', type: 'quantitative', scale: log ? { type: 'log' } : { zero: true }, title: `firm-TF${log ? ' (log scale)' : ''}` },
+          y: { field: 'p_tf', type: 'quantitative', scale: log ? { type: 'log' } : { zero: true }, title: `person-TF${log ? ' (log scale)' : ''}` },
+          size: { field: 'units', type: 'quantitative', scale: { type: 'sqrt', range: [12, 500] }, legend: null },
+          color: { field: 'reversed', type: 'nominal', scale: { domain: [false, true], range: [css('--persons'), css('--div-pos')] }, legend: { orient: 'bottom', title: 'reversed (person-TF < firm-TF)' } },
+          href: { field: 'href' },
+          tooltip: [{ field: 'name', title: 'subsystem' }, { field: 'p_tf', title: 'person-TF' }, { field: 'f_tf', title: 'firm-TF' }, { field: 'log2_ratio', format: '.2f', title: 'log2 ratio' }, { field: 'units', format: ',', title: 'units' }] } },
+    ] }).then((r) => { if (r && r.view) r.view.addEventListener('click', (ev, item) => { if (item && item.datum && item.datum.name) go({ view: 'subsystem', sub: item.datum.name }); }); });
+    root.append(el('p', { class: 'caption' }, `${fInt(pts.length)} subsystems. The dashed line is person-TF = firm-TF; points under it are reversed. Select a point to open its subsystem page.` + (dropped ? ` ${fInt(dropped)} subsystems with no truck factor${log ? ' or a truck factor of 0' : ''} are not in the chart.` : '')));
+    // ratio distribution
+    const lr = list.map((r) => r.log2_ratio).filter(isNum);
+    const h = chartBox();
+    root.append(el('h2', { text: 'Distribution of the log2 ratio' }), h);
+    vl(h, { height: 200, data: { values: lr.map((v) => ({ v })) },
+      mark: { type: 'bar', color: css('--accent') },
+      encoding: { x: { field: 'v', type: 'quantitative', bin: { step: 0.25 }, title: 'log2 ratio = log2(person-TF / firm-TF)' },
+        y: { aggregate: 'count', type: 'quantitative', title: 'subsystems' }, tooltip: [{ aggregate: 'count', title: 'subsystems' }] } });
+    const rev = list.filter((r) => r.reversed).length;
+    root.append(el('div', { class: 'tiles' },
+      tile(fInt(lr.length), 'subsystems with a log2 ratio'), tile(fNum(median(lr), 2), 'median log2 ratio'),
+      tile(fNum(quantile(lr, 0.25), 2), 'first quartile'), tile(fNum(quantile(lr, 0.75), 2), 'third quartile'),
+      tile(fInt(rev), 'reversed'), tile(fInt(list.filter((r) => r.f_tf && r.p_tf === r.f_tf).length), 'person-TF = firm-TF')));
+    root.append(notes({
+      shows: 'The included subsystems of the selection: summed numbers of the selection, the kernel-wide numbers of the rule, the largest firms of the selection, a table with the main measures of each subsystem, person-TF against firm-TF, and the distribution of the log2 ratio.',
+      read: [
+        'The tiles “The selection” change when you include or exclude subsystems. The tiles “' + KW + '” do not change: they are the kernel-wide row of the rule.',
+        'Select a column title to sort the table. Select a subsystem name to open its subsystem page.',
+        'In the scatter plot, one point is one subsystem. The x axis is firm-TF and the y axis is person-TF. The area of a point is the units of the subsystem. The axes are linear by default; the log option helps when the values go from 1 to several hundred.',
+        'Log2 ratio 0: person-TF equals firm-TF. Log2 ratio 1: person-TF is 2 times firm-TF. A negative log2 ratio is a reversed subsystem.',
+      ],
+      computed: computedCommon().concat([
+        'Ratio = person-TF / firm-TF; log2 ratio = log2(ratio); both are empty when firm-TF is 0.',
+        'Selection firm HHI = Σ s², with s the share of each firm of the summed firm units of the included subsystems. Effective number of firms = 1 / HHI. CR1, CR4, CR10: the shares of the 1, 4 and 10 largest firms of the selection.',
+        overlapNote()]),
+      limits: [1, 5, 6, 9],
+    }));
+  };
   function sortRows(list) {
     const k = S.sort, d = S.dir === 'asc' ? 1 : -1;
-    return [...list].sort((a, b) => {
+    return list.slice().sort((a, b) => {
       const x = a[k], y = b[k];
-      if (k === 'name') return d * String(x).localeCompare(String(y));
-      const xn = x == null ? -Infinity : +x, yn = y == null ? -Infinity : +y;
-      return xn === yn ? a.name.localeCompare(b.name) : d * (xn - yn);
+      if (k === 'name' || k === 'top_firm') return d * String(x || '').localeCompare(String(y || ''));
+      const xn = isNum(x) ? x : (typeof x === 'boolean' ? +x : -Infinity), yn = isNum(y) ? y : (typeof y === 'boolean' ? +y : -Infinity);
+      return d * (xn - yn) || a.name.localeCompare(b.name);
     });
   }
 
-  V.subsystems = (root) => {
-    const all = subRows();
-    root.append(el('h1', { text: 'Subsystems' }),
-      el('p', { class: 'lede' }, `${ruleLabel(S.rule)}: ${ADAPT(S.rule)}.`));
-    const search = el('input', { type: 'search', value: S.q, placeholder: 'Part of a name', style: 'width:min(24em,100%)' });
-    const commNames = Object.keys(R().community_map).sort();
-    const ctl = el('div', { class: 'controls' },
-      el('label', { class: 'ctl' }, 'Search', search), minCtl(),
-      S.rule === 'maintainers-section' && commNames.length
-        ? selectCtl('Community (MAINTAINERS list)', 'comm', [['', 'all sections'], ...commNames.map((c) => [c, c])]) : null);
-    root.append(ctl);
-    const host = el('div');
-    root.append(host);
-    const draw = () => {
-      host.replaceChildren();
-      if (S.sub) host.append(detail(S.sub));
-      const list = sortRows(filtered());
-      const cols = SUB_COLS();
-      if (S.comm) cols.splice(2, 0, { key: 'overlap', label: 'units in the community', num: true, fmt: fInt, title: 'units of the files that are in this section and in the community' });
-      host.append(el('p', { class: 'caption' }, `${fInt(list.length)} of ${fInt(all.length)} subsystems match.` + (S.comm ? ` The sections of the community ${S.comm}.` : '')),
-        table(cols, list.slice(0, tableLimit), { sortable: true, rowClass: (r) => (r.name === S.sub ? 'sel' : null) }));
-      if (list.length > tableLimit) {
-        host.append(el('div', { class: 'more' }, el('button', { type: 'button', onclick: () => { tableLimit += 200; draw(); } }, `Show 200 more (${fInt(list.length - tableLimit)} not shown)`)));
-      }
-    };
-    search.addEventListener('input', debounce(() => { S.q = search.value; tableLimit = 100; history.replaceState(null, '', '#' + makeHash()); draw(); }, 200));
-    draw();
-    const ex = exampleRow(all);
-    root.append(notes({
-      shows: `One row for each subsystem of the rule ${S.rule}, with the main measures of both layers. Select a name to see all measures of one subsystem.`,
-      read: [
-        'Select a column header to sort by it; select it again to change the order. The search keeps the names that hold the text. The minimum size keeps the subsystems with at least that number of units. With MAINTAINERS sections, the community list keeps the sections that share files with one MAINTAINERS list, and adds the units of these shared files.',
-        'The “p” columns are the person layer and the “f” columns the firm layer. A subsystem is reversed when firm-TF is above person-TF.',
-        ex ? `Example: ${ex.name} has ${fInt(ex.p_holders)} persons and ${fInt(ex.f_holders)} firms; ${fInt(ex.pony)} persons and ${fInt(ex.f_ef)} firms hold half of its units (Pony Factor and Elephant Factor). Its person-TF is ${fInt(ex.p_tf)} and its firm-TF is ${fInt(ex.f_tf)}.` : '',
-      ],
-      computed: computedCommon().concat(R().meta.sources.community_map ? [`Community drill-down: ${R().meta.sources.community_map}. A file is in a community when its MAINTAINERS section names the list.`] : [],
-        R().meta.sources.sections ? [`MAINTAINERS entries: ${R().meta.sources.sections}, from MAINTAINERS at ${R().tag}. The entry text is rebuilt from the lines of the section in file order. Maintainer and reviewer names and e-mails come from this public file; the organization comes from the e-mail domain.`] : []),
-      limits: [1, 2, 7, 9, 10, 11],
-    }));
-  };
-
-  // ---------- MAINTAINERS metadata (public names and e-mails of the MAINTAINERS file) ----------
-  function secIndex() {
-    const st = R().sections;
+  // ---- MAINTAINERS panels ----
+  function secIndex(rel = R()) {
+    const st = rel.sections;
     if (!st) return null;
-    const key = 'sec|' + R().tag;
+    const key = 'sec|' + rel.tag;
     if (!cache.has(key)) {
       const t = st.table, byTitle = new Map(), byList = new Map();
       t.title.forEach((x, i) => {
@@ -518,7 +724,6 @@
     for (const k of Object.keys(t)) r[k] = t[k][i];
     return r;
   }
-  const plural = (n, w) => `${fInt(n)} ${w}${n === 1 ? '' : 's'}`;
   const entryText = (r) => [r.title, ...r.entries.map(([t, v]) => `${t}:\t${v}`)].join('\n');
   const entryValues = (r, tag) => r.entries.filter((e) => e[0] === tag).map((e) => e[1]);
   const linkOrText = (v) => (/^https?:\/\//.test(v) ? el('a', { href: v, rel: 'noopener' }, v) : v);
@@ -550,24 +755,24 @@
   }
   const LIST_SECTIONS = 60;
   function listPanel(name, idx, open) {
-    const rows = (idx.byList.get(name) || []).map(secRow);
+    const list = (idx.byList.get(name) || []).map(secRow);
     const box = el('details', { class: 'panel maint', open: open ? true : null });
-    box.append(el('summary', null, el('strong', null, `MAINTAINERS sections of the list ${name}`), ` · ${fInt(rows.length)} sections`));
-    if (!rows.length) {
+    box.append(el('summary', null, el('strong', null, `MAINTAINERS sections of the list ${name}`), ` · ${fInt(list.length)} sections`));
+    if (!list.length) {
       box.append(el('p', { class: 'small', text: 'No MAINTAINERS section names this list.' }));
       return box;
     }
-    rows.sort((a, b) => (b.matched_tokens || 0) - (a.matched_tokens || 0) || a.line - b.line);
+    list.sort((a, b) => (b.matched_tokens || 0) - (a.matched_tokens || 0) || a.line - b.line);
     box.append(table([
-      { key: 'title', label: 'section', cell: (x) => el('a', { href: linkTo({ view: 'subsystems', rule: 'maintainers-section', sub: x.title, q: '', comm: '' }), target: '_self' }, x.title) },
+      { key: 'title', label: 'section', cell: (x) => el('a', { href: linkTo({ view: 'subsystem', rule: 'maintainers-section', sub: x.title, sel: '' }), target: '_self' }, x.title) },
       { key: 'status', label: 'status' },
       { key: 'maintainers', label: 'maintainers (M:)', cell: (x) => people(x.maintainers).map((p) => p.name || p.email).join(', ') || '–' },
       { key: 'orgs', label: 'organizations', cell: (x) => (x.maintainer_orgs || []).map(([o, n]) => `${o} (${n})`).join(', ') || '–' },
       { key: 'matched_files', label: 'files with tokens', num: true, fmt: fInt },
       { key: 'matched_tokens', label: 'tokens', num: true, fmt: fInt },
-      { key: 'line', label: 'source', cell: (x) => el('a', { href: x.source_url, rel: 'noopener' }, `line ${fInt(x.line)}`) }], rows.slice(0, LIST_SECTIONS)),
-    el('p', { class: 'caption' }, (rows.length > LIST_SECTIONS ? `The ${LIST_SECTIONS} sections with the most tokens are in the table; ${fInt(rows.length - LIST_SECTIONS)} more are not. ` : '') +
-      'A section is in the list when one of its L: lines names the list. Select a section to see its full entry.'));
+      { key: 'line', label: 'source', cell: (x) => el('a', { href: x.source_url, rel: 'noopener' }, `line ${fInt(x.line)}`) }], list.slice(0, LIST_SECTIONS)),
+    el('p', { class: 'caption' }, (list.length > LIST_SECTIONS ? `The ${LIST_SECTIONS} sections with the most tokens are in the table; ${fInt(list.length - LIST_SECTIONS)} more are not. ` : '') +
+      'A section is in the list when one of its L: lines names the list. Select a section to open its subsystem page under maintainers-section.'));
     return box;
   }
   function maintPanel(name, rule, open) {
@@ -581,140 +786,7 @@
     return null;
   }
 
-  function maintSection(names) {
-    const panels = names.map((n) => maintPanel(n, S.rule, false)).filter(Boolean);
-    return el('div', null, panels.length ? [el('h2', { text: 'MAINTAINERS entries of the chosen subsystems' }), panels] : null);
-  }
-
-  function detail(name) {
-    const r = byName(name);
-    const box = el('section', { class: 'panel', 'aria-label': `Subsystem ${name}` });
-    if (!r) return box;
-    box.append(el('div', { style: 'display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;align-items:baseline' },
-      el('h2', { style: 'margin:0', text: name }),
-      el('div', null,
-        el('a', { href: linkTo({ view: 'curves', subs: uniq([...S.subs.length ? S.subs : ['(all)'], name]) }), target: '_self' }, 'Concentration curves'), ' · ',
-        el('button', { class: 'link', type: 'button', onclick: () => go({ sub: '' }) }, 'Close'))));
-    box.append(el('div', { class: 'tiles' },
-      tile(fInt(r.units), 'units'), tile(fInt(r.files), 'files'), tile(fInt(r.p_holders), 'persons'), tile(fInt(r.f_holders), 'firms'),
-      tile(fInt(r.p_tf), 'person-TF'), tile(fInt(r.f_tf), 'firm-TF'), tile(fNum(r.ratio, 2), 'ratio'), tile(fNum(r.log2_ratio, 2), 'log2 ratio'),
-      tile(r.reversed ? 'yes' : 'no', 'reversed'), tile(fInt(r.pony), 'Pony Factor'), tile(fInt(r.f_ef), 'Elephant Factor (firms)'),
-      tile(fPct(r.coverage), 'firm coverage'), tile(fNum(r.p_eff, 1), 'effective persons'), tile(fNum(r.f_eff, 1), 'effective firms')),
-      maintPanel(name, S.rule, true));
-    const parts = [{ who: 'firms', share: r.coverage, what: 'organizations of the database' }]
-      .concat(PSEUDO.map(([k, id, what]) => ({ who: id, share: r[k], what })));
-    box.append(el('h3', { text: 'Units by kind of firm-layer holder' }),
-      table([{ key: 'who', label: 'holder' }, { key: 'what', label: 'what it is' },
-        { key: 'share', label: 'share of the units', num: true, fmt: (x) => fPct(x) },
-        { key: 'bar', label: '', cell: (x) => el('span', { class: 'bar', style: `width:${Math.round((x.share || 0) * 160)}px` }) }], parts));
-    const grid = el('div', { class: 'grid2' });
-    box.append(grid);
-    const tops = (R().top_firms[subKey()] || {})[name] || [];
-    const firms = tops.map(([i, s], j) => ({ holder: R().firm_names[i], share: s / 10000, rank: j + 1 }));
-    const c1 = chartBox();
-    grid.append(el('div', null, el('h3', { text: `The ${firms.length} largest firms (share of firm units)` }), c1));
-    if (firms.length) {
-      vl(c1, { height: Math.max(120, firms.length * 22), data: { values: firms },
-        mark: { type: 'bar', color: css('--firms'), cornerRadiusEnd: 2 },
-        encoding: { y: { field: 'holder', type: 'nominal', sort: null, title: null },
-          x: { field: 'share', type: 'quantitative', axis: { format: '.0%' }, title: 'share of the firm units' },
-          tooltip: [{ field: 'holder', title: 'firm' }, { field: 'share', format: '.2%', title: 'share' }] } });
-    }
-    const pc = personCurve(name);
-    const c2 = chartBox();
-    grid.append(el('div', null, el('h3', { text: 'The 10 largest persons (anonymous ranks, share of all units)' }), c2));
-    if (pc) {
-      const ps = [];
-      for (let j = 0; j < Math.min(10, pc.k.length); j++) if (pc.k[j] === j + 1) ps.push({ rank: 'P' + (j + 1), share: (pc.s[j] - (j ? pc.s[j - 1] : 0)) / 10000 });
-      vl(c2, { height: ps.length * 22, data: { values: ps },
-        mark: { type: 'bar', color: css('--persons'), cornerRadiusEnd: 2 },
-        encoding: { y: { field: 'rank', type: 'nominal', sort: null, title: null },
-          x: { field: 'share', type: 'quantitative', axis: { format: '.0%' }, title: 'share of all units' },
-          tooltip: [{ field: 'rank', title: 'person' }, { field: 'share', format: '.2%', title: 'share' }] } });
-    } else c2.append(el('p', { class: 'caption', text: `No person ranks: the subsystem has fewer than ${fInt(R().curve_floor)} units.` }));
-    if (S.rule === 'maintainers-list' && R().community_map[name]) {
-      const secs = R().community_map[name];
-      box.append(el('h3', { text: `MAINTAINERS sections in this community (${secs.length})` }),
-        el('p', { class: 'small' }, el('a', { href: linkTo({ view: 'subsystems', rule: 'maintainers-section', comm: name, sub: '', q: '' }), target: '_self' }, 'Show these sections with their measures')),
-        table([{ key: 0, label: 'section', cls: 'name' }, { key: 1, label: 'units in the community', num: true, fmt: fInt }], secs.slice(0, 15)),
-        secs.length > 15 ? el('p', { class: 'caption', text: `${secs.length - 15} more sections are in the full list.` }) : null);
-    }
-    return box;
-  }
-
-  V['person-firm'] = (root) => {
-    const min = +S.min;
-    const all = subRows().filter((r) => r.units >= min);
-    const log = S.xs === 'log';
-    const pts = all.filter((r) => isNum(r.p_tf) && isNum(r.f_tf) && (!log || r.p_tf > 0));
-    const dropped = all.length - pts.length;
-    root.append(el('h1', { text: 'Person vs firm' }),
-      el('p', { class: 'lede', text: 'Person-TF against firm-TF for each subsystem, the distribution of the ratio and the log2 ratio, and the list of reversed subsystems.' }),
-      el('div', { class: 'controls' }, seg('person-TF axis', 'xs', [['log', 'log scale'], ['linear', 'linear']]), minCtl()));
-    const c = chartBox('chart tall');
-    root.append(c);
-    const maxF = Math.max(2, ...pts.map((r) => r.f_tf));
-    const maxP = Math.max(2, ...pts.map((r) => r.p_tf));
-    const diag = [];
-    for (let v = 1; v <= Math.min(maxF, maxP); v += Math.max(1, Math.floor(maxF / 60))) diag.push({ x: v, y: v });
-    diag.push({ x: Math.min(maxF, maxP), y: Math.min(maxF, maxP) });
-    vl(c, { height: 420, layer: [
-      { data: { values: diag }, mark: { type: 'line', strokeDash: [4, 4], color: css('--mute'), strokeWidth: 1 },
-        encoding: { x: { field: 'x', type: 'quantitative' }, y: { field: 'y', type: 'quantitative' } } },
-      { data: { values: pts.map((r) => ({ name: r.name, p_tf: r.p_tf, f_tf: r.f_tf, log2: r.log2_ratio, ratio: r.ratio, units: r.units, persons: r.p_holders, firms: r.f_holders })) },
-        mark: { type: 'circle', opacity: 0.85, stroke: css('--surface'), strokeWidth: 0.8 },
-        encoding: {
-          x: { field: 'p_tf', type: 'quantitative', scale: { type: log ? 'log' : 'linear', nice: false }, title: `person-TF: persons in the truck factor${log ? ' (log scale)' : ''}` },
-          y: { field: 'f_tf', type: 'quantitative', scale: { zero: true }, title: 'firm-TF: firms in the truck factor' },
-          color: { field: 'log2', type: 'quantitative', scale: divergingScale(), title: 'log2 ratio', legend: { orient: 'right', gradientLength: 160 } },
-          size: { field: 'units', type: 'quantitative', scale: { type: 'sqrt', range: [12, 500] }, legend: null },
-          tooltip: [{ field: 'name', title: 'subsystem' }, { field: 'p_tf', title: 'person-TF' }, { field: 'f_tf', title: 'firm-TF' },
-            { field: 'ratio', title: 'ratio', format: '.2f' }, { field: 'log2', title: 'log2 ratio', format: '.2f' },
-            { field: 'units', title: 'units', format: ',' }, { field: 'persons', title: 'persons', format: ',' }, { field: 'firms', title: 'firms', format: ',' }] } },
-    ] });
-    root.append(el('p', { class: 'caption' }, `${fInt(pts.length)} subsystems are on the chart.` + (dropped ? ` ${fInt(dropped)} subsystems are not: person-TF is 0 or empty, and a log axis has no 0.` : '')));
-    const lr = all.map((r) => r.log2_ratio).filter(isNum);
-    const h = chartBox();
-    root.append(el('h2', { text: 'Log2 ratio distribution' }), h);
-    vl(h, { height: 220, layer: [
-      { data: { values: lr.map((v) => ({ v })) }, mark: { type: 'bar', color: css('--ink-2'), cornerRadiusTopLeft: 2, cornerRadiusTopRight: 2 },
-        encoding: { x: { field: 'v', type: 'quantitative', bin: { step: 0.25 }, title: 'log2 ratio = log2(person-TF / firm-TF)' },
-          y: { aggregate: 'count', type: 'quantitative', title: 'subsystems' },
-          tooltip: [{ field: 'v', bin: { step: 0.25 }, title: 'log2 ratio' }, { aggregate: 'count', title: 'subsystems' }] } },
-      { data: { values: [{ x: 0 }] }, mark: { type: 'rule', color: css('--div-neg'), strokeDash: [3, 3] }, encoding: { x: { field: 'x', type: 'quantitative' } } },
-    ] });
-    const sum = R().rules.filter((r) => R().subsystems[subKey(r)]).map((rule) => {
-      const rs = subRows(rule).filter((r) => r.units >= min);
-      const l = rs.map((r) => r.log2_ratio).filter(isNum);
-      return { rule, n: rs.length, f0: rs.filter((r) => r.f_tf === 0).length, rev: rs.filter((r) => r.reversed).length,
-        p10: quantile(l, 0.1), med: median(l), p90: quantile(l, 0.9), rmed: median(rs.map((r) => r.ratio)) };
-    });
-    root.append(el('h3', { text: 'Ratio and log2 ratio for each subsystem rule' }),
-      table([{ key: 'rule', label: 'subsystem rule' }, { key: 'n', label: 'subsystems', num: true, fmt: fInt },
-        { key: 'f0', label: 'firm-TF = 0', num: true, fmt: fInt }, { key: 'rev', label: 'reversed', num: true, fmt: fInt },
-        { key: 'p10', label: 'log2 ratio p10', num: true, fmt: (x) => fNum(x) }, { key: 'med', label: 'log2 ratio median', num: true, fmt: (x) => fNum(x) },
-        { key: 'p90', label: 'log2 ratio p90', num: true, fmt: (x) => fNum(x) }, { key: 'rmed', label: 'ratio median', num: true, fmt: (x) => fNum(x) }], sum));
-    const rev = all.filter((r) => r.reversed).sort((a, b) => b.units - a.units);
-    root.append(el('h2', { text: `Reversed subsystems (${rev.length})` }),
-      rev.length ? table([{ key: 'name', label: 'subsystem', cls: 'name', cell: (r) => el('a', { href: linkTo({ view: 'subsystems', sub: r.name }), target: '_self' }, r.name) },
-        { key: 'units', label: 'units', num: true, fmt: fInt }, { key: 'p_holders', label: 'persons', num: true, fmt: fInt },
-        { key: 'f_holders', label: 'firms', num: true, fmt: fInt }, { key: 'p_tf', label: 'person-TF', num: true, fmt: fInt },
-        { key: 'f_tf', label: 'firm-TF', num: true, fmt: fInt }, { key: 'ratio', label: 'ratio', num: true, fmt: (x) => fNum(x) },
-        { key: 'log2_ratio', label: 'log2 ratio', num: true, fmt: (x) => fNum(x) }], rev.slice(0, 300)) : el('p', { text: 'No subsystem of this selection is reversed.' }));
-    const ex = exampleRow(all.length ? all : subRows());
-    root.append(notes({
-      shows: 'One point for each subsystem of the rule. The point compares the truck factor of the person layer with the truck factor of the firm layer. Under the chart: the distribution of the log2 ratio, a summary for each rule, and the reversed subsystems.',
-      read: [
-        `The x axis is person-TF (a number of persons)${log ? ' on a log scale, because person-TF goes from 1 to several hundred' : ''}. The y axis is firm-TF (a number of firms) on a linear scale. The dashed line is person-TF = firm-TF. A point above the line is reversed: firm-TF is above person-TF. The colour is the log2 ratio: red above 0, grey near 0 and blue below 0 (reversed). The size of a point is the units of the subsystem.`,
-        'In the histogram, each bar counts the subsystems in a log2 ratio bin of 0.25. The dashed line is log2 ratio 0. Log2 ratio 1: person-TF is 2 times firm-TF; log2 ratio 3: 8 times. A subsystem with firm-TF 0 has no ratio; the summary table counts it in “firm-TF = 0”. p10 and p90 are the 10th and 90th percentiles.',
-        ex ? `Example: ${ex.name} has person-TF ${fInt(ex.p_tf)} and firm-TF ${fInt(ex.f_tf)}, so the ratio is ${fNum(ex.ratio)} and the log2 ratio is ${fNum(ex.log2_ratio)}.` : '',
-      ],
-      computed: computedCommon().concat(['ratio = person-TF / firm-TF; log2 ratio = log2(ratio); reversed when firm-TF is above person-TF. The page computes them from the two truck factors of the selected expert rule.']),
-      limits: [5, 6, 8, 9, 10],
-    }));
-  };
-
-  // ---- heat tree ----
+  // ---- treemap (heat tree) ----
   function squarify(items, x, y, w, h) {
     const total = items.reduce((s, d) => s + d.value, 0);
     const out = [];
@@ -748,10 +820,10 @@
     if (row.length) lay(row);
     return out;
   }
-  function treeIndex() {
-    const t = R().tree[comboKey()];
+  function treeIndex(rel = R()) {
+    const t = rel.tree[comboKey()];
     if (!t) return null;
-    const key = 'tree#' + S.rel + comboKey();
+    const key = 'tree#' + rel.tag + comboKey();
     if (cache.has(key)) return cache.get(key);
     const nodes = t.node.map((n, i) => { const o = {}; for (const c of Object.keys(t)) o[c] = t[c][i]; return o; });
     const by = new Map(nodes.map((n) => [n.node, n]));
@@ -766,13 +838,519 @@
     const c = PF_CLASSES.find((p) => p[0] === cls);
     return c ? [css(c[2]), c[3] || css('--ink')] : [css('--pf-none'), css('--ink')];
   };
+  const pfLegend = () => el('div', { class: 'legend' }, PF_CLASSES.map(([name, pf, v]) => el('span', null, el('span', { class: 'sw', style: `background:${css(v)}` }), `${name} (${pf})`)),
+    el('span', null, el('span', { class: 'sw', style: `background:${css('--pf-none')}` }), 'no firm units'));
+  // leaves: [{n: node, g: group name or null}]; returns the svg element.
+  function treemap(leaves, W, H, opts) {
+    const svg = svgEl('svg', { viewBox: `0 0 ${W} ${H}`, role: 'img', 'aria-label': opts.label || 'Treemap' });
+    const cls = S.col === 'firm' ? 'firm_pf_class' : 'person_pf_class';
+    const total = opts.total || leaves.reduce((s, d) => s + d.n.units, 0) || 1;
+    const drawLeaf = (d) => {
+      const n = d.n;
+      const [fill, ink] = pfColour(n[cls]);
+      const clickable = opts.onSelect && opts.clickable(n);
+      const dim = opts.dim && opts.dim(n);
+      const r = svgEl('rect', { class: 'tile-r' + (clickable ? ' click' : ''), x: d.x, y: d.y, width: Math.max(0, d.w), height: Math.max(0, d.h), fill, 'fill-opacity': dim ? 0.18 : null },
+        svgEl('title', null, `${n.node}${dim ? ' (not in the selection)' : ''}\nunits ${fInt(n.units)} (${fPct(n.units / total)} of the shown root)\nperson PF ${fInt(n.person_pf)} (${n.person_pf_class || '–'}) · firm PF ${fInt(n.firm_pf)} (${n.firm_pf_class || '–'})\npersons ${fInt(n.person_holders)} · firms ${fInt(n.firm_holders)} · firm coverage ${fPct(n.firm_coverage)}\nlargest firm ${n.top_firm ? firmLabel(R(), n.top_firm) : '–'} (${fPct(n.top_firm_share)} of firm units)`));
+      if (clickable) r.addEventListener('click', () => opts.onSelect(n));
+      svg.append(r);
+      if (d.w > 54 && d.h > 28) {
+        const name = n.node.split('/').pop() || n.node;
+        const maxCh = Math.floor((d.w - 8) / 6.6);
+        svg.append(svgEl('text', { x: d.x + 4, y: d.y + 14, fill: dim ? css('--mute') : ink, 'font-size': 11.5, 'font-weight': 600, 'pointer-events': 'none' }, name.length > maxCh ? name.slice(0, maxCh - 1) + '…' : name),
+          svgEl('text', { x: d.x + 4, y: d.y + 27, fill: dim ? css('--mute') : ink, 'font-size': 10.5, 'pointer-events': 'none' }, `PF ${fInt(n.person_pf)} → ${fInt(n.firm_pf)}`));
+      }
+    };
+    if (leaves.some((d) => d.g)) {
+      const gm = new Map();
+      for (const d of leaves) { if (!gm.has(d.g)) gm.set(d.g, []); gm.get(d.g).push(d); }
+      const gl = squarify([...gm.entries()].map(([g, ls]) => ({ g, ls, value: ls.reduce((s, d) => s + d.n.units, 0) })).sort((a, b) => b.value - a.value), 0, 0, W, H);
+      for (const g of gl) {
+        const head = g.h > 40 && g.w > 50 ? 16 : 0;
+        svg.append(svgEl('rect', { x: g.x, y: g.y, width: g.w, height: g.h, fill: css('--surface'), stroke: css('--ink'), 'stroke-width': 1.2 }));
+        if (head) svg.append(svgEl('text', { x: g.x + 4, y: g.y + 12, 'font-size': 11, 'font-weight': 700, fill: css('--ink'), 'pointer-events': 'none' }, String(g.g).split('/').pop()));
+        for (const d of squarify(g.ls.map((d) => Object.assign(d, { value: d.n.units })), g.x + 1, g.y + head + 1, g.w - 2, g.h - head - 2)) drawLeaf(d);
+      }
+    } else {
+      for (const d of squarify(leaves.map((d) => Object.assign(d, { value: d.n.units })), 0, 0, W, H)) drawLeaf(d);
+    }
+    return svg;
+  }
+  const treeCols = () => [{ key: 'node', label: 'folder', cls: 'mono' }, { key: 'units', label: 'units', num: true, fmt: fInt },
+    { key: 'person_pf', label: 'person PF', num: true, fmt: fInt }, { key: 'person_pf_class', label: 'person class' },
+    { key: 'firm_pf', label: 'firm PF', num: true, fmt: fInt }, { key: 'firm_pf_class', label: 'firm class' },
+    { key: 'firm_coverage', label: 'firm coverage', num: true, fmt: (x) => fPct(x) },
+    { key: 'top_firm', label: 'largest firm', fmt: (x) => (x ? firmLabel(R(), x) : '–') }];
+  // The tree folders of a subsystem: the folder itself (folder rules) or the F: folders of its
+  // MAINTAINERS sections. Returns {nodes, note}.
+  function foldersOf(name, rule = S.rule) {
+    const T = treeIndex();
+    if (!T) return { nodes: [], note: 'This file has no tree table for this attribution and affiliation.' };
+    if (FOLDER_RULE(rule) || rule === 'pilone-meirelles-2026') {
+      const base = name.endsWith('/(other)') ? name.slice(0, -8) : name;
+      if (base === '(root)') return { nodes: [], note: 'The subsystem holds files of the root folder only; the tree has no node for it.' };
+      if (T.by.has(base)) return { nodes: [T.by.get(base)], note: name.endsWith('/(other)') ? `The subsystem is the small folders and files of ${base} that are not subsystems of their own; the treemap shows all of ${base}.` : '' };
+      let p = base;
+      while (p.includes('/')) { p = p.slice(0, p.lastIndexOf('/')); if (T.by.has(p)) return { nodes: [T.by.get(p)], note: `The tree goes 3 levels deep; ${base} is below its node ${p}, which the treemap shows.` }; }
+      return { nodes: [], note: `The tree has no folder ${base}.` };
+    }
+    const idx = secIndex();
+    if (!idx) return { nodes: [], note: 'This file has no MAINTAINERS sections.' };
+    const secs = rule === 'maintainers-section' ? [idx.byTitle.get(name)].filter((x) => x != null) : (idx.byList.get(name) || []);
+    const fs = uniq(secs.flatMap((i) => entryValues(secRow(i), 'F')).filter((v) => v.endsWith('/')).map((v) => v.replace(/\/+$/, '')));
+    const nodes = fs.map((f) => T.by.get(f)).filter(Boolean);
+    const outside = fs.length - nodes.length;
+    return { nodes: uniq(nodes).sort((a, b) => b.units - a.units),
+      note: !fs.length ? 'The MAINTAINERS entry names no folder (F: lines with a trailing /).'
+        : `The tiles are the ${plural(nodes.length, 'folder')} that the F: lines of the entry name${outside ? `; ${fInt(outside)} more are deeper than the tree (3 levels) or hold no units` : ''}. A folder can hold files of other sections too.` };
+  }
 
+  // ---- subsystem page ----
+  function curvePoints(r, base) {
+    const pc = curveOf('person', r.i), fc = curveOf('firm', r.i);
+    const out = [];
+    if (pc) for (let j = 0; j < pc.k.length; j++) out.push({ who: 'persons', k: pc.k[j], s: pc.s[j] / 10000, n: pc.n });
+    if (fc) {
+      const f = base === 'all' ? r.coverage : 1;
+      for (let j = 0; j < fc.k.length; j++) out.push({ who: 'firms', k: fc.k[j], s: fc.s[j] / 10000 * f, n: fc.n });
+    }
+    return out;
+  }
+  function topkChart(box, r) {
+    const pts = curvePoints(r, S.base);
+    if (!pts.length) { box.append(el('p', { class: 'caption', text: `No top-k curve: the subsystem has fewer than ${fInt(R().curve_floor)} units.` })); return; }
+    const nmax = Math.max(...pts.map((p) => p.n));
+    const log = nmax > 50;
+    const marks = [{ who: 'persons', k: r.pony, y: 0.5, label: `Pony Factor ${fInt(r.pony)}` }];
+    if (S.base === 'firm') marks.push({ who: 'firms', k: r.f_ef, y: 0.5, label: `Elephant Factor ${fInt(r.f_ef)}` });
+    vl(box, { height: 250, title: { text: 'Top-k curve', subtitle: `${fInt(r.p_holders)} persons · ${fInt(r.f_holders)} firms · firm coverage ${fPct(r.coverage)}` },
+      layer: [
+        { data: { values: [{ y: 0.5 }] }, mark: { type: 'rule', strokeDash: [2, 3], color: css('--mute') }, encoding: { y: { field: 'y', type: 'quantitative' } } },
+        { data: { values: pts }, mark: { type: 'line', strokeWidth: 2 },
+          encoding: { x: { field: 'k', type: 'quantitative', scale: { type: log ? 'log' : 'linear', domain: [1, nmax], nice: false }, title: `k, the number of largest holders${log ? ' (log scale)' : ''}` },
+            y: { field: 's', type: 'quantitative', scale: { domain: [0, 1] }, axis: { format: '.0%' }, title: S.base === 'all' ? 'share of all units' : 'share of the units of the layer' },
+            color: { field: 'who', type: 'nominal', scale: COLOR_LAYER(), legend: { orient: 'bottom', title: null } },
+            tooltip: [{ field: 'who', title: 'layer' }, { field: 'k', title: 'k' }, { field: 's', title: 'share', format: '.1%' }] } },
+        { data: { values: marks }, mark: { type: 'point', filled: true, size: 70, stroke: css('--surface'), strokeWidth: 2, opacity: 1 },
+          encoding: { x: { field: 'k', type: 'quantitative' }, y: { field: 'y', type: 'quantitative' }, color: { field: 'who', type: 'nominal', scale: COLOR_LAYER() },
+            tooltip: [{ field: 'label', title: 'value' }] } },
+        { data: { values: marks.filter((m) => m.who === 'persons') }, mark: { type: 'text', align: 'left', dx: 6, dy: 14 },
+          encoding: { x: { field: 'k', type: 'quantitative' }, y: { field: 'y', type: 'quantitative' }, text: { field: 'label' } } },
+        { data: { values: marks.filter((m) => m.who === 'firms') }, mark: { type: 'text', align: 'right', dx: -6, dy: -9 },
+          encoding: { x: { field: 'k', type: 'quantitative' }, y: { field: 'y', type: 'quantitative' }, text: { field: 'label' } } },
+      ] });
+  }
+  function lorenzChart(box, r) {
+    const z = +S.zoom / 100;
+    const pc = curveOf('person', r.i), fc = curveOf('firm', r.i);
+    if (!pc && !fc) { box.append(el('p', { class: 'caption', text: 'No Lorenz curve: the subsystem is below the curve size floor.' })); return; }
+    const pts = [];
+    const add = (c, who) => {
+      if (!c) return;
+      pts.push({ who, x: 1, y: 1, k: 0 });
+      for (let j = 0; j < c.k.length; j++) {
+        const x = 1 - c.k[j] / c.n;
+        pts.push({ who, x, y: 1 - c.s[j] / 10000, k: c.k[j] });
+        if (x < 1 - z) break;
+      }
+    };
+    add(pc, 'persons'); add(fc, 'firms');
+    const ymin = Math.min(...pts.filter((p) => p.x >= 1 - z - 1e-9).map((p) => p.y));
+    vl(box, { height: 250, title: { text: `Lorenz curve, the largest ${S.zoom}% of the holders`, subtitle: `Gini: persons ${fNum(r.p_gini, 3)} · firms ${fNum(r.f_gini, 3)}` },
+      data: { values: pts }, mark: { type: 'line', strokeWidth: 2, clip: true, point: false },
+      encoding: { x: { field: 'x', type: 'quantitative', scale: { domain: [1 - z, 1], nice: false }, axis: { format: '.0%' }, title: 'share of the holders, smallest first' },
+        y: { field: 'y', type: 'quantitative', scale: { domain: [Math.max(0, Math.floor(ymin * 20) / 20), 1], nice: false }, axis: { format: '.0%' }, title: 'share of the units held up to x' },
+        color: { field: 'who', type: 'nominal', scale: COLOR_LAYER(), legend: { orient: 'bottom', title: null } },
+        tooltip: [{ field: 'who', title: 'layer' }, { field: 'k', title: 'largest holders left out' }, { field: 'x', format: '.2%', title: 'x' }, { field: 'y', format: '.1%', title: 'y' }] } });
+  }
+  const MEASURE_ROWS = [
+    ['units', 'units', 'units', 'f_units', fInt, 'units (all) / firm units'],
+    ['holders', 'holders', 'p_holders', 'f_holders', fInt, 'persons / firms with units'],
+    ['tf', 'truck factor (TF)', 'p_tf', 'f_tf', fInt, 'person-TF / firm-TF'],
+    ['ef', 'Pony Factor / Elephant Factor', 'pony', 'f_ef', fInt, 'fewest holders with at least 50% of the kept units'],
+    ['major', 'major owners', 'p_major', 'f_major', fInt, 'holders with strictly more than 50% together'],
+    ['hhi', 'HHI', 'p_hhi', 'f_hhi', (x) => fNum(x, 4), 'sum of the squared shares'],
+    ['eff', 'effective holders (1/HHI)', 'p_eff', 'f_eff', (x) => fNum(x, 1), 'on the firm layer: effective number of firms'],
+    ['gini', 'Gini', 'p_gini', 'f_gini', (x) => fNum(x, 3), ''],
+    ['cr1', 'CR1', 'p_cr1', 'f_cr1', (x) => fPct(x), 'share of the largest holder'],
+    ['cr4', 'CR4', 'p_cr4', 'f_cr4', (x) => fPct(x), 'share of the 4 largest holders'],
+    ['cr10', 'CR10', 'p_cr10', 'f_cr10', (x) => fPct(x), 'share of the 10 largest holders'],
+  ];
+  function measureTable(r) {
+    return table([{ key: 'label', label: 'measure' }, { key: 'p', label: 'persons', num: true }, { key: 'f', label: 'firms', num: true }, { key: 'note', label: '', cls: 'small muted' }],
+      MEASURE_ROWS.map(([, label, pk, fk, fmt, note]) => ({ label, p: fmt(r[pk]), f: fmt(r[fk]), note })).concat([
+        { label: 'firm coverage', p: '–', f: fPct(r.coverage), note: 'firm units / all units' },
+        { label: 'ratio · log2 ratio · reversed', p: `${fNum(r.ratio)} · ${fNum(r.log2_ratio)} · ${r.reversed ? 'yes' : 'no'}`, f: '', note: 'person-TF / firm-TF' }]));
+  }
+
+  function pickSub() {
+    const inc = incRows();
+    if (S.sub && rowByName(S.sub)) return rowByName(S.sub);
+    const pool = inc.length ? inc : rows();
+    return pool.slice().sort((a, b) => b.units - a.units)[0] || null;
+  }
+
+  V.subsystem = (root) => {
+    const r = pickSub();
+    root.append(el('h1', { text: 'Subsystem' }));
+    if (!r) { root.append(placeholder('No subsystem', 'The rule has no subsystem with units for this attribution and affiliation.')); return; }
+    const inc = included();
+    const order = incRows().sort((a, b) => b.units - a.units);
+    const pos = order.findIndex((x) => x.i === r.i);
+    const listId = 'subpick';
+    const inp = el('input', { type: 'search', list: listId, placeholder: 'Type a subsystem name', style: 'width:min(30em,100%)', 'aria-label': 'Open a subsystem' });
+    const open = () => { const v = inp.value.trim(); if (rowByName(v)) go({ sub: v }); };
+    inp.addEventListener('change', open);
+    inp.addEventListener('keydown', (e) => { if (e.key === 'Enter') open(); });
+    root.append(el('div', { class: 'controls' },
+      el('label', { class: 'ctl' }, 'Subsystem (all names of the rule)', inp),
+      el('datalist', { id: listId }, rows().map((x) => el('option', { value: x.name }))),
+      el('div', { class: 'ctl' }, el('span', { class: 'muted small' }, 'In the selection, by units'), el('div', { class: 'btns' },
+        el('button', { type: 'button', disabled: pos <= 0 ? true : null, onclick: () => go({ sub: order[pos - 1].name }) }, '‹ larger'),
+        el('button', { type: 'button', disabled: pos < 0 || pos >= order.length - 1 ? true : null, onclick: () => go({ sub: order[pos + 1].name }) }, 'smaller ›')))));
+    root.append(el('h2', { class: 'subname', text: r.name }),
+      el('p', { class: 'small muted' }, `${ruleLabel(S.rule)} · ${R().tag} · ${attrLabel(S.attr)} · ${S.aff}` +
+        (inc.has(r.i) ? ` · number ${fInt(pos + 1)} of the ${fInt(order.length)} included subsystems by units` : ' · this subsystem is not in the selection'),
+        inc.has(r.i) ? null : [' ', el('button', { class: 'link', type: 'button', onclick: () => { const s = new Set(inc); s.add(r.i); setIncluded(s); } }, 'Include it')]));
+    const nav = [['sec-measures', 'Measures'], ['sec-holders', 'Largest holders'], ['sec-curves', 'Curves'], ['sec-tree', 'Folders'],
+      ['sec-orgs', 'Organizations'], ['sec-history', 'History'], ['sec-flow', 'Patch flow'], ['sec-compare', 'Releases']];
+    root.append(el('nav', { class: 'toc', 'aria-label': 'Parts of the subsystem page' }, nav.map(([id, t], j) => [j ? ' · ' : '', el('a', { href: '#', target: '_self', onclick: (e) => { e.preventDefault(); const t2 = document.getElementById(id); if (t2) t2.scrollIntoView(); } }, t)])));
+    root.append(el('div', { class: 'tiles' },
+      tile(fInt(r.units), 'units'), tile(fInt(r.files), 'files'), tile(fInt(r.p_holders), 'persons'), tile(fInt(r.f_holders), 'firms'),
+      tile(fInt(r.p_tf), 'person-TF'), tile(fInt(r.f_tf), 'firm-TF'), tile(fNum(r.ratio, 2), 'ratio'), tile(fNum(r.log2_ratio, 2), 'log2 ratio'),
+      tile(r.reversed ? 'yes' : 'no', 'reversed'), tile(fInt(r.pony), 'Pony Factor'), tile(fInt(r.f_ef), 'Elephant Factor (firms)'),
+      tile(fPct(r.coverage), 'firm coverage')));
+    const mp = maintPanel(r.name, S.rule, true);
+    if (mp) root.append(mp);
+    else if (S.rule === 'maintainers-section' || S.rule === 'maintainers-list') root.append(el('p', { class: 'caption', text: 'No MAINTAINERS entry for this name in this file.' }));
+    // measures
+    root.append(el('h2', { id: 'sec-measures', text: 'Measures of both layers' }), measureTable(r));
+    const parts = [{ who: 'firms', share: r.coverage, what: 'organizations of the database' }]
+      .concat(PSEUDO.map(([k, id, what]) => ({ who: id, share: r[k], what })));
+    root.append(el('h3', { text: 'Units by kind of firm-layer holder' }),
+      table([{ key: 'who', label: 'holder' }, { key: 'what', label: 'what it is' },
+        { key: 'share', label: 'share of the units', num: true, fmt: (x) => fPct(x) },
+        { key: 'bar', label: '', cell: (x) => el('span', { class: 'bar', style: `width:${Math.round((x.share || 0) * 160)}px` }) }], parts));
+    // holders
+    root.append(el('h2', { id: 'sec-holders', text: 'Largest holders' }));
+    const grid = el('div', { class: 'grid2' });
+    root.append(grid);
+    const fa = firmsOf(r.i);
+    let ft = 0;
+    for (let j = 1; j < fa.length; j += 2) ft += fa[j];
+    const firms = [];
+    for (let j = 0; j < Math.min(20, fa.length); j += 2) firms.push({ firm: firmName(R(), fa[j]), id: R().firm_ids[fa[j]], units: fa[j + 1], share: fa[j + 1] / (ft || 1), all: fa[j + 1] / (r.units || 1), rank: j / 2 + 1 });
+    const c1 = chartBox();
+    grid.append(el('div', null, el('h3', { text: `The ${firms.length} largest firms (share of the firm units)` }), c1));
+    if (firms.length) {
+      vl(c1, { height: Math.max(120, firms.length * 22), data: { values: firms },
+        mark: { type: 'bar', color: css('--firms'), cornerRadiusEnd: 2 },
+        encoding: { y: { field: 'firm', type: 'nominal', sort: null, title: null },
+          x: { field: 'share', type: 'quantitative', axis: { format: '.0%' }, title: 'share of the firm units' },
+          tooltip: [{ field: 'firm' }, { field: 'share', format: '.2%', title: 'share of firm units' }, { field: 'all', format: '.2%', title: 'share of all units' }, { field: 'units', format: ',' }] } });
+    } else c1.append(el('p', { class: 'caption', text: 'No firm holds units of this subsystem.' }));
+    const pc = curveOf('person', r.i);
+    const c2 = chartBox();
+    grid.append(el('div', null, el('h3', { text: 'The 10 largest persons (anonymous ranks, share of all units)' }), c2));
+    if (pc) {
+      const ps = [];
+      for (let j = 0; j < Math.min(10, pc.k.length); j++) if (pc.k[j] === j + 1) ps.push({ rank: 'P' + (j + 1), share: (pc.s[j] - (j ? pc.s[j - 1] : 0)) / 10000 });
+      vl(c2, { height: ps.length * 22, data: { values: ps },
+        mark: { type: 'bar', color: css('--persons'), cornerRadiusEnd: 2 },
+        encoding: { y: { field: 'rank', type: 'nominal', sort: null, title: null },
+          x: { field: 'share', type: 'quantitative', axis: { format: '.0%' }, title: 'share of all units' },
+          tooltip: [{ field: 'rank', title: 'person' }, { field: 'share', format: '.2%', title: 'share' }] } });
+    } else c2.append(el('p', { class: 'caption', text: `No person ranks: the subsystem has fewer than ${fInt(R().curve_floor)} units.` }));
+    // curves
+    root.append(el('h2', { id: 'sec-curves', text: 'Concentration curves' }),
+      el('div', { class: 'controls' }, seg('Firm curve base', 'base', [['firm', 'firm units only'], ['all', 'all units']]),
+        slider('Lorenz zoom: the largest holders', 'zoom', 1, 10, 0.5, '%')));
+    const g2 = el('div', { class: 'grid2' });
+    root.append(g2);
+    const b1 = chartBox(), b2 = chartBox();
+    g2.append(b1, b2);
+    topkChart(b1, r); lorenzChart(b2, r);
+    // folders
+    root.append(el('h2', { id: 'sec-tree', text: 'Heat tree of its folders' }));
+    const fo = foldersOf(r.name);
+    if (!fo.nodes.length) root.append(el('p', { class: 'caption', text: fo.note || 'No folder of the tree belongs to this subsystem.' }));
+    else {
+      const T = treeIndex();
+      let leaves;
+      let label;
+      if (fo.nodes.length === 1) {
+        const n = fo.nodes[0];
+        const kids = T.kids.get(n.node) || [];
+        leaves = kids.length ? kids.map((k) => ({ n: k, g: null })) : [{ n, g: null }];
+        label = `the folders under ${n.node}`;
+      } else { leaves = fo.nodes.map((n) => ({ n, g: null })); label = 'the folders of the entry'; }
+      leaves = leaves.sort((a, b) => b.n.units - a.n.units).slice(0, 60);
+      const box = el('div', { class: 'heattree' });
+      root.append(el('div', { class: 'controls' }, seg('Colour', 'col', [['firm', 'firm PF class'], ['person', 'person PF class']])), pfLegend(), box);
+      const W = Math.max(320, Math.min(1100, root.clientWidth || 900)), H = Math.round(Math.max(260, Math.min(520, W * 0.45)));
+      box.append(treemap(leaves, W, H, { label: `Treemap of ${label}`, onSelect: (n) => go({ view: 'heat-tree', root: n.node }), clickable: (n) => T.kids.has(n.node) && n.depth <= 2 }));
+      root.append(el('p', { class: 'caption' }, `The tiles are ${label}${leaves.length >= 60 ? ' (the 60 largest)' : ''}. The area is the units, the colour the PF class. ${fo.note} Select a tile to open it in the heat tree.`),
+        el('details', null, el('summary', { class: 'small', text: 'Table of the tiles' }), table(treeCols(), leaves.map((d) => d.n))));
+    }
+    // organizations
+    root.append(el('h2', { id: 'sec-orgs', text: 'Its organizations' }));
+    if (firms.length) {
+      const orgRows = [];
+      for (let j = 0; j < fa.length && orgRows.length < 25; j += 2) orgRows.push({ rank: j / 2 + 1, id: R().firm_ids[fa[j]], firm: firmName(R(), fa[j]), units: fa[j + 1], share: fa[j + 1] / (ft || 1), all: fa[j + 1] / (r.units || 1) });
+      root.append(table([{ key: 'rank', label: 'rank', num: true }, { key: 'firm', label: 'firm', cell: (x) => el('a', { href: linkTo({ view: 'orgs', org: x.id }), target: '_self' }, x.firm) },
+        { key: 'units', label: 'units', num: true, fmt: fInt }, { key: 'share', label: 'share of the firm units', num: true, fmt: (x) => fPct(x, 2) },
+        { key: 'all', label: 'share of all units', num: true, fmt: (x) => fPct(x, 2) }], orgRows),
+        el('p', { class: 'caption', text: `${fInt(fa.length / 2)} firms hold units of this subsystem; the 25 largest are in the table. Pseudo holders are not firms: see “Units by kind of firm-layer holder”.` }));
+    }
+    if (S.rule === 'maintainers-section' && secIndex() && secIndex().byTitle.has(r.name)) {
+      const sr = secRow(secIndex().byTitle.get(r.name));
+      root.append(el('p', { class: 'small' }, el('strong', null, 'Organizations of the maintainers (M:): '), (sr.maintainer_orgs || []).map(([o, n]) => `${o} (${n})`).join(' · ') || '–',
+        el('br'), el('strong', null, 'Top parents (orgdb-4.9-parent): '), (sr.maintainer_orgs_parent || []).map(([o, n]) => `${o} (${n})`).join(' · ') || '–'));
+    }
+    if (S.rule === 'maintainers-list' && R().community_map[r.name]) {
+      const secs = R().community_map[r.name];
+      root.append(el('h3', { text: `MAINTAINERS sections in this community (${secs.length})` }),
+        table([{ key: 0, label: 'section', cls: 'name', cell: (x) => el('a', { href: linkTo({ view: 'subsystem', rule: 'maintainers-section', sub: x[0] }), target: '_self' }, x[0]) },
+          { key: 1, label: 'units in the community', num: true, fmt: fInt }], secs.slice(0, 15)),
+        secs.length > 15 ? el('p', { class: 'caption', text: `${secs.length - 15} more sections are not in the table.` }) : null);
+    }
+    // history
+    root.append(el('h2', { id: 'sec-history', text: 'History views' }));
+    const hbox = el('div', null, el('p', { class: 'loading', role: 'status', text: 'The history views are loading.' }));
+    root.append(hbox);
+    const token = renderToken;
+    historyOf(R().tag).then((h) => { if (token === renderToken) historySection(hbox, h, r); })
+      .catch((e) => { console.error(e); hbox.replaceChildren(el('p', { class: 'error', text: 'The history views did not load: ' + e.message })); });
+    // patch flow
+    root.append(el('h2', { id: 'sec-flow', text: "Trees that carried this subsystem's patches" }), flowSection(r));
+    // comparison
+    root.append(el('h2', { id: 'sec-compare', text: 'Releases compared' }), compareSection(r));
+    root.append(notes({
+      shows: 'One subsystem of the rule: its MAINTAINERS entry, the measures of both layers, the largest firms and persons, the top-k and Lorenz curves, its folders in the heat tree, its organizations, its history views, the trees that carried its patches, and the same measures in the other releases of this file.',
+      read: [
+        'Choose a subsystem with the name field, or step through the included subsystems with “larger” and “smaller”. The page can show a subsystem that is not in the selection; then a note says so.',
+        'Blue is persons and orange is firms. Persons appear only as anonymous ranks (P1 is the person with the most units). “Share of the firm units” leaves out the pseudo holders; “share of all units” does not.',
+        'In the top-k chart, the x axis is k, the number of largest holders (log scale when the subsystem has more than 50 holders); the y axis is the share of the units that they hold. The dotted line is 50%. In the Lorenz chart, the x axis is the share of the holders, smallest first, from 100% minus the zoom to 100%.',
+      ],
+      computed: computedCommon({ noSel: true }).concat([
+        `Each curve keeps the first 10 ranks and then one rank for each of 50 steps of log(k) / log(n), with n the number of holders. Curves exist for the subsystems with at least ${fInt(R().curve_floor)} units.`,
+        'The Pony Factor and the Elephant Factor marks are the values of the metrics table, not values read from the curve.',
+        'The firm table and the firm chart come from the firm holders of the holders table (all firms with units).']),
+      limits: [1, 5, 6, 8, 9, 10, 11],
+    }));
+  };
+
+  // ---- subsystem page: history views ----
+  function histKeys(h, view) { return h && h[view] ? Object.keys(h[view]) : []; }
+  function historySection(box, h, r) {
+    box.replaceChildren();
+    if (!h) { box.append(placeholder('No history views in this file', `The history views of ${R().tag} are not in this file. The stages kota.stages.ages, kota.stages.activity and kota.stages.trailers write them to runs/${R().tag}/history-views/.`)); return; }
+    const tagYear = +((h.stats && h.stats.activity && h.stats.activity.tag_time) || (meta().published || '9999')).slice(0, 4) || 9999;
+    // ages
+    box.append(el('h3', { text: 'Age slices: who holds the code written in each period' }));
+    const ak = `${S.attr}|${S.ident}|${S.aff}|${S.rule}`;
+    const ages = histRows(h, 'ages', ak, r.i);
+    if (!ages) {
+      const have = uniq(histKeys(h, 'ages').map((k) => k.split('|')).filter((k) => k[3] === S.rule).map((k) => `${k[0]} with ${k[2]}`));
+      box.append(el('p', { class: 'caption', text: `No age slices for ${S.attr}, ${S.aff} and ${S.rule}. ` + (have.length ? `They exist for: ${have.join('; ')}.` : `Age slices exist for the rules ${uniq(histKeys(h, 'ages').map((k) => k.split('|')[3])).join(', ') || 'none'}.`) }));
+    } else {
+      const sl = h.slices || {};
+      const list = ages.filter((x) => x.sl !== 0).map((x) => Object.assign(x, { label: (sl[String(x.sl)] || {}).label || String(x.sl) })).sort((a, b) => a.sl - b.sl);
+      const c = chartBox();
+      box.append(c);
+      const tf = [];
+      for (const x of list) { tf.push({ slice: x.label, who: 'persons', v: x.ptf }); tf.push({ slice: x.label, who: 'firms', v: x.ftf }); }
+      const order = list.map((x) => x.label);
+      vl(c, { height: 220, hconcat: [
+        { width: 260, data: { values: list }, mark: { type: 'bar', color: css('--accent') }, title: { text: 'Share of the units', subtitle: 'units of the slice / all units of the subsystem' },
+          encoding: { x: { field: 'label', type: 'nominal', sort: order, title: null, axis: { labelAngle: -30 } }, y: { field: 'sh', type: 'quantitative', axis: { format: '.0%' }, title: 'share of the units' },
+            tooltip: [{ field: 'label', title: 'slice' }, { field: 'sh', format: '.1%', title: 'share' }, { field: 'u', format: ',', title: 'units' }] } },
+        { width: 300, data: { values: tf }, mark: { type: 'line', point: { filled: true, size: 50 } }, title: { text: 'Truck factor of the slice', subtitle: 'the code of the slice only' },
+          encoding: { x: { field: 'slice', type: 'nominal', sort: order, title: null, axis: { labelAngle: -30 } }, y: { field: 'v', type: 'quantitative', title: 'truck factor', scale: { zero: true } },
+            color: { field: 'who', type: 'nominal', scale: COLOR_LAYER(), legend: { orient: 'bottom', title: null } }, tooltip: [{ field: 'slice' }, { field: 'who' }, { field: 'v', title: 'TF' }] } },
+      ], width: undefined, autosize: { type: 'pad' } });
+      box.append(table([{ key: 'label', label: 'slice' }, { key: 'u', label: 'units', num: true, fmt: fInt }, { key: 'sh', label: 'share', num: true, fmt: (x) => fPct(x) },
+        { key: 'ph', label: 'persons', num: true, fmt: fInt }, { key: 'fh', label: 'firms', num: true, fmt: fInt },
+        { key: 'ptf', label: 'person-TF', num: true, fmt: fInt }, { key: 'ftf', label: 'firm-TF', num: true, fmt: fInt }, { key: 'pony', label: 'Pony Factor', num: true, fmt: fInt },
+        { key: 'cov', label: 'firm coverage', num: true, fmt: (x) => fPct(x) },
+        { key: 'tf', label: 'largest firm', cell: (x) => (isNum(x.tf) ? `${firmName(R(), x.tf)} (${fPct(x.tfs, 0)})` : '–') }], list),
+      el('p', { class: 'caption', text: 'A slice holds the surviving units whose author time falls in the period, counted back from the commit date of the tag. The measures of a slice use the units of that slice only.' }));
+    }
+    // activity
+    box.append(el('h3', { text: 'Activity over time: commits per year' }));
+    const act = histRows(h, 'activity', `${S.ident}|${S.aff}|${S.rule}`, r.i);
+    if (!act || !act.length) box.append(el('p', { class: 'caption', text: `No activity rows for ${S.aff} and ${S.rule}${histKeys(h, 'activity').length ? '' : ' (no activity table in this file)'}.` }));
+    else {
+      const ys = act.filter((x) => x.y >= 2005 && x.y <= tagYear).sort((a, b) => a.y - b.y);
+      const pts = [];
+      for (const x of ys) { pts.push({ y: String(x.y), who: 'persons', v: x.pa }); pts.push({ y: String(x.y), who: 'firms', v: x.fa }); }
+      const g = el('div', { class: 'grid2' });
+      const c1 = chartBox(), c2 = chartBox();
+      g.append(c1, c2);
+      box.append(g);
+      vl(c1, { height: 200, title: { text: 'Commits that touch the subsystem' }, data: { values: ys.map((x) => ({ y: String(x.y), c: x.c })) }, mark: { type: 'bar', color: css('--accent') },
+        encoding: { x: { field: 'y', type: 'ordinal', title: null, axis: { labelAngle: -45 } }, y: { field: 'c', type: 'quantitative', title: 'commits' }, tooltip: [{ field: 'y', title: 'year' }, { field: 'c', title: 'commits', format: ',' }] } });
+      vl(c2, { height: 200, title: { text: 'Active holders (with a commit in the year)' }, data: { values: pts }, mark: { type: 'line', point: { size: 20 } },
+        encoding: { x: { field: 'y', type: 'ordinal', title: null, axis: { labelAngle: -45 } }, y: { field: 'v', type: 'quantitative', title: 'holders' },
+          color: { field: 'who', type: 'nominal', scale: COLOR_LAYER(), legend: { orient: 'bottom', title: null } }, tooltip: [{ field: 'y', title: 'year' }, { field: 'who' }, { field: 'v', title: 'holders' }] } });
+      box.append(el('details', null, el('summary', { class: 'small', text: 'Table of the years' }),
+        table([{ key: 'y', label: 'year' }, { key: 'c', label: 'commits', num: true, fmt: fInt }, { key: 'pa', label: 'active persons', num: true, fmt: fInt },
+          { key: 'fa', label: 'active firms', num: true, fmt: fInt }, { key: 'f1', label: 'share of the top firm', num: true, fmt: (x) => fPct(x) },
+          { key: 'ft', label: 'top firm', cell: (x) => (isNum(x.ft) ? firmName(R(), x.ft) : '–') }], ys.slice().reverse())),
+        el('p', { class: 'caption', text: `One commit counts once in a year when it changes at least one file of the subsystem (no merges). Years before 2005 and after ${tagYear} are not shown. Firm shares are of the commits of firms (pseudo holders left out).` }));
+    }
+    // trailers
+    box.append(el('h3', { text: 'Trailers: who signs off, reviews, acks and tests' }));
+    const tk = `${S.ident}|${S.aff}|${S.rule}`;
+    const tr = histRows(h, 'trailers', tk, r.i);
+    const tn = h.trailer_names || [];
+    if (!tr || !tr.length) box.append(el('p', { class: 'caption', text: `No trailer rows for ${S.aff} and ${S.rule}.` }));
+    else {
+      box.append(table([{ key: 'tr', label: 'trailer', fmt: (x) => tn[x] || x }, { key: 'n', label: 'trailers', num: true, fmt: fInt },
+        { key: 'ph', label: 'persons', num: true, fmt: fInt }, { key: 'fh', label: 'firms', num: true, fmt: fInt },
+        { key: 'pef', label: 'persons with 50%', num: true, fmt: fInt }, { key: 'fef', label: 'firms with 50%', num: true, fmt: fInt },
+        { key: 'ft', label: 'top firm', cell: (x) => (isNum(x.ft) ? `${firmName(R(), x.ft)} (${fPct(x.ftop, 0)})` : '–') },
+        ], tr.sort((a, b) => b.n - a.n)),
+      el('p', { class: 'caption', text: 'A trailer is a footer line of a commit message (for example “Reviewed-by: name <address>”). “Persons with 50%” and “firms with 50%” are the fewest holders whose trailers reach half of the trailers (Elephant Factor on trailers). Firm shares leave out the pseudo holders.' }));
+    }
+    const sr = histRows(h, 'self_review', tk, r.i);
+    if (sr && sr.length) {
+      box.append(el('h4', { text: 'Self-review share' }),
+        table([{ key: 'tr', label: 'trailer', fmt: (x) => tn[x] || x }, { key: 'n', label: 'trailers', num: true, fmt: fInt },
+          { key: 'pairs', label: 'firm pairs', num: true, fmt: fInt }, { key: 'same', label: 'same firm', num: true, fmt: fInt },
+          { key: 'share', label: 'self-review share', num: true, fmt: (x) => fPct(x) }, { key: 'own', label: 'reviewer is the author', num: true, fmt: fInt }], sr),
+        el('p', { class: 'caption', text: 'Firm pairs: the trailers where the reviewer and the author both map to a firm and the reviewer is not the author. Same firm: the pairs where it is the same firm. Self-review share = same firm / firm pairs.' }));
+    }
+  }
+
+  // ---- subsystem page: patch flow ----
+  const flowCell = (v) => {
+    if (typeof v === 'number') return Number.isInteger(v) ? fInt(v) : fNum(v, 3);
+    if (Array.isArray(v)) return v.map((x) => (Array.isArray(x) ? `${x[0]} (${isNum(x[2]) ? fPct(x[2], 0) : fInt(x[1])})` : String(x))).join(' · ');
+    return v ?? '–';
+  };
+  function flowSection(r) {
+    const pf = R().patchflow;
+    if (!pf) return placeholder('No patch flow data in this file', [`The patch flow of ${R().tag} (the trees that carry patches into the mainline) is not in this file yet. The builder reads runs/${R().tag}/patchflow/ at the next build.`]);
+    const hits = [];
+    for (const [name, t] of Object.entries(pf.tables || {})) {
+      const cols = Object.keys(t);
+      const sc = cols.find((c) => c === 'subsystem') || cols.find((c) => c.includes('subsystem'));
+      if (!sc) continue;
+      const rc = cols.find((c) => c === 'subsystem_rule' || c === 'rule');
+      const ac = cols.includes('affiliation') ? 'affiliation' : null;
+      const idx = [];
+      for (let j = 0; j < t[sc].length; j++) if (t[sc][j] === r.name && (!rc || t[rc][j] === S.rule) && (!ac || t[ac][j] === S.aff)) idx.push(j);
+      const pref = ['hop', 'layer', 'patches', 'trees', 'top_tree', 'top_tree_share', 'tree_shares', 'holders', 'truck_factor', 'elephant_factor', 'top_share', 'top_owner_firm', 'top_code_firm', 'same_firm_share'];
+      const rank = (c) => (pref.includes(c) ? pref.indexOf(c) : pref.length);
+      const keep = cols.filter((c) => c !== sc && c !== rc && c !== ac && c !== 'identity' && idx.some((j) => t[c][j] != null))
+        .sort((a, b) => rank(a) - rank(b));
+      if (idx.length) hits.push({ name, t, cols: keep, idx });
+    }
+    if (!hits.length) return el('p', { class: 'caption', text: `The patch flow tables (${pf.source}) have no rows for this subsystem under ${S.rule}.` });
+    return el('div', null, hits.map((x) => el('div', null, el('p', { class: 'small muted', text: `Table ${x.name} (${pf.source})` }),
+      table(x.cols.map((c) => ({ key: c, label: c.replace(/_/g, ' '), num: typeof x.t[c][x.idx[0]] === 'number', fmt: flowCell })),
+        x.idx.slice(0, 50).map((j) => { const o = {}; for (const c of x.cols) o[c] = x.t[c][j]; return o; })))));
+  }
+
+  // ---- subsystem page: releases compared ----
+  function compareSection(r) {
+    const others = B.releases.filter((x) => x.tag !== R().tag);
+    if (!others.length) return el('p', { class: 'caption', text: 'This file holds one release only.' });
+    const rels = [R(), ...others].sort((a, b) => a.tag.localeCompare(b.tag, 'en', { numeric: true }));
+    const per = rels.map((rel) => {
+      const sw = sweepFor(rel);
+      const expOk = S.exp === defaultExp() || (sw && sw.experts.includes(S.exp));
+      const row = rowsOf(rel, S.rule, expOk ? S.exp : `${rel.meta.default_expert.rule} ${rel.meta.default_expert.tau}`).find((x) => x.name === r.name) || null;
+      let top = null;
+      if (row) {
+        const a = (rel.firm_units[subKey()] || [])[row.i] || [];
+        let t = 0;
+        for (let j = 1; j < a.length; j += 2) t += a[j];
+        if (a.length) top = `${firmName(rel, a[0])} (${fPct(a[1] / (t || 1), 0)})`;
+      }
+      return { rel, row, top, expOk };
+    });
+    const M = [['units', 'units', fInt], ['files', 'files', fInt], ['p_holders', 'persons', fInt], ['f_holders', 'firms', fInt],
+      ['p_tf', 'person-TF', fInt], ['f_tf', 'firm-TF', fInt], ['ratio', 'ratio', (x) => fNum(x)], ['log2_ratio', 'log2 ratio', (x) => fNum(x)],
+      ['pony', 'Pony Factor', fInt], ['f_ef', 'Elephant Factor (firms)', fInt], ['coverage', 'firm coverage', (x) => fPct(x)],
+      ['p_hhi', 'person HHI', (x) => fNum(x, 4)], ['f_hhi', 'firm HHI', (x) => fNum(x, 4)], ['f_eff', 'effective number of firms (1/HHI)', (x) => fNum(x, 1)],
+      ['f_cr1', 'firm CR1', (x) => fPct(x)], ['f_cr4', 'firm CR4', (x) => fPct(x)]];
+    const first = per[0], last = per[per.length - 1];
+    const data = M.map(([k, label, fmt]) => {
+      const o = { label };
+      for (const p of per) o[p.rel.tag] = p.row ? fmt(p.row[k]) : 'not in this release';
+      const a = first.row && first.row[k], b = last.row && last.row[k];
+      o.change = isNum(a) && isNum(b) ? (k === 'coverage' || k.startsWith('f_cr') ? fSigned((b - a) * 100, 1) + ' points' : fSigned(b - a, Number.isInteger(a) && Number.isInteger(b) ? 0 : 3)) : '–';
+      return o;
+    });
+    data.push(Object.assign({ label: 'largest firm', change: '' }, Object.fromEntries(per.map((p) => [p.rel.tag, p.top || '–']))));
+    const cols = [{ key: 'label', label: 'measure' }, ...per.map((p) => ({ key: p.rel.tag, label: p.rel.tag + (p.rel.tag === R().tag ? ' (shown)' : ''), num: true })),
+      { key: 'change', label: `change ${first.rel.tag} → ${last.rel.tag}`, num: true }];
+    return el('div', null, table(cols, data),
+      el('p', { class: 'caption' }, `The same subsystem name, rule, attribution and affiliation in each release. A subsystem can change its files between releases (MAINTAINERS changes, folders move), so a change of a measure can come from a change of the subsystem itself.` +
+        (per.some((p) => !p.expOk) ? ` The expert rule ${expLabel(S.exp)} has no sweep in ${per.filter((p) => !p.expOk).map((p) => p.rel.tag).join(', ')}; there the truck factors use the default rule.` : '')));
+  }
+
+  // ---- measures across the selection ----
+  const MEAS = {
+    hhi: ['HHI', 'p_hhi', 'f_hhi', [0, 1]], eff: ['effective holders (1/HHI)', 'p_eff', 'f_eff', null], gini: ['Gini', 'p_gini', 'f_gini', [0, 1]],
+    cr1: ['CR1', 'p_cr1', 'f_cr1', [0, 1]], cr4: ['CR4', 'p_cr4', 'f_cr4', [0, 1]], cr10: ['CR10', 'p_cr10', 'f_cr10', [0, 1]],
+    tf: ['truck factor', 'p_tf', 'f_tf', null], pf: ['Pony Factor / Elephant Factor', 'pony', 'f_ef', null],
+  };
+  V.measures = (root) => {
+    const [label, pk, fk, dom] = MEAS[S.meas];
+    root.append(el('h1', { text: 'Measures' }),
+      el('p', { class: 'lede', text: 'One concentration measure for persons and for firms, over the included subsystems: the person value against the firm value, and the distribution of each.' }),
+      el('div', { class: 'controls' }, seg('Measure', 'meas', Object.entries(MEAS).map(([k, v]) => [k, v[0].split(' (')[0]])), seg('Axes', 'xs', [['linear', 'linear'], ['log', 'log']])));
+    const log = S.xs === 'log';
+    const list = incRows();
+    const pts = list.filter((r) => isNum(r[pk]) && isNum(r[fk]) && (!log || (r[pk] > 0 && r[fk] > 0))).map((r) => ({ name: r.name, x: r[fk], y: r[pk], units: r.units }));
+    const mx = dom ? dom[1] : Math.max(1, ...pts.map((p) => Math.max(p.x, p.y)));
+    const c = chartBox('chart tall');
+    root.append(el('h2', { text: `${label}: persons against firms` }), c);
+    const sc = (d) => (log ? { type: 'log' } : d ? { domain: d } : { zero: true });
+    vl(c, { height: 400, layer: [
+      { data: { values: [{ v: log ? Math.min(...pts.map((p) => Math.min(p.x, p.y)), 1) : 0 }, { v: mx }] }, mark: { type: 'line', strokeDash: [4, 4], color: css('--mute'), strokeWidth: 1 },
+        encoding: { x: { field: 'v', type: 'quantitative' }, y: { field: 'v', type: 'quantitative' } } },
+      { data: { values: pts }, mark: { type: 'circle', opacity: 0.7, color: css('--accent') },
+        encoding: { x: { field: 'x', type: 'quantitative', scale: sc(dom), title: `${label}, firms${log ? ' (log scale)' : ''}` },
+          y: { field: 'y', type: 'quantitative', scale: sc(dom), title: `${label}, persons${log ? ' (log scale)' : ''}` },
+          size: { field: 'units', type: 'quantitative', scale: { type: 'sqrt', range: [12, 500] }, legend: null },
+          tooltip: [{ field: 'name', title: 'subsystem' }, { field: 'y', title: 'persons', format: '.4~f' }, { field: 'x', title: 'firms', format: '.4~f' }, { field: 'units', format: ',' }] } },
+    ] }).then((res) => { if (res && res.view) res.view.addEventListener('click', (ev, item) => { if (item && item.datum && item.datum.name) go({ view: 'subsystem', sub: item.datum.name }); }); });
+    root.append(el('p', { class: 'caption', text: `${fInt(pts.length)} of ${fInt(list.length)} included subsystems. The dashed line is person value = firm value. Select a point to open its subsystem page.` }));
+    const dist = [];
+    for (const r of list) { if (isNum(r[pk])) dist.push({ who: 'persons', v: r[pk] }); if (isNum(r[fk])) dist.push({ who: 'firms', v: r[fk] }); }
+    const h = chartBox();
+    root.append(el('h2', { text: `Distribution of the ${label}` }), h);
+    vl(h, { height: 180, data: { values: dist }, mark: { type: 'tick', thickness: 1.5, opacity: 0.5 },
+      encoding: { x: { field: 'v', type: 'quantitative', scale: dom ? { domain: dom } : { zero: true }, title: label },
+        y: { field: 'who', type: 'nominal', title: null }, color: { field: 'who', type: 'nominal', scale: COLOR_LAYER(), legend: null } } });
+    const P = list.map((r) => r[pk]).filter(isNum), F = list.map((r) => r[fk]).filter(isNum);
+    const k = kernelRow();
+    root.append(table([{ key: 'who', label: '' }, { key: 'n', label: 'subsystems', num: true, fmt: fInt }, { key: 'q1', label: 'first quartile', num: true }, { key: 'md', label: 'median', num: true },
+      { key: 'q3', label: 'third quartile', num: true }, { key: 'kw', label: KW, num: true }],
+    [['persons', P, k && k[pk]], ['firms', F, k && k[fk]]].map(([who, a, kw]) => ({ who, n: a.length, q1: fNum(quantile(a, 0.25), 3), md: fNum(median(a), 3), q3: fNum(quantile(a, 0.75), 3), kw: fNum(kw, 3) }))));
+    root.append(notes({
+      shows: 'One measure of concentration for the two layers, one point for each included subsystem, and the quartiles of the measure over the included subsystems.',
+      read: [
+        'The x axis is the value for firms and the y axis the value for persons. A point above the dashed line has a higher value for persons than for firms. The area of a point is the units of the subsystem.',
+        'HHI goes from near 0 (many equal holders) to 1 (one holder). Effective holders = 1 / HHI; on the firm layer it is the effective number of firms. CR1, CR4 and CR10 are the shares of the 1, 4 and 10 largest holders. These are plain measures; this file applies no thresholds to them.',
+        `The column “${KW}” is the kernel-wide row of the rule; it does not change with the selection.`,
+      ],
+      computed: computedCommon({ noExpert: S.meas !== 'tf' }).concat(['The firm layer leaves out the pseudo holders (independent, free-provider, pre-git-import, unknown).']),
+      limits: [5, 6, 9, 11],
+    }));
+  };
+
+  // ---- heat tree ----
   V['heat-tree'] = (root) => {
     root.append(el('h1', { text: 'Heat tree' }),
       el('p', { class: 'lede', text: 'A treemap of the folders under a root folder. The area of a tile is its units, and its colour is the Pony Factor (PF) class of the folder.' }));
     const T = treeIndex();
     if (!T) {
-      root.append(placeholder('No tree table for this combination', `This file has no tree table for ${comboKey()}. The tree tables come from python -m kota.stages.tree ${R().tag}.`));
+      root.append(placeholder('No tree table for this combination', `This file has no tree table for ${comboKey()} at ${R().tag}. The tree tables come from python -m kota.stages.tree ${R().tag}.`));
       return;
     }
     const rootNode = T.by.get(S.root) || T.by.get('/');
@@ -782,19 +1360,24 @@
       selectCtl('Root folder', 'root', roots.map((n) => [n.node, `${n.node} (${fBig(n.units)})`])),
       rootNode.depth >= 2 ? null : seg('Depth below the root', 'lv', [['1', '1 level'], ['2', '2 levels (groups)']]),
       seg('Colour', 'col', [['firm', 'firm PF class'], ['person', 'person PF class']]),
-      (() => {
-        const r = el('input', { type: 'range', min: 10, max: 120, step: 5, value: S.tiles, 'aria-label': 'Largest tiles shown' });
-        const out = el('output', null, S.tiles);
-        r.addEventListener('input', () => { out.textContent = r.value; });
-        r.addEventListener('change', () => go({ tiles: r.value }, false));
-        return el('label', { class: 'ctl' }, 'Largest tiles shown', el('span', { style: 'display:flex;gap:8px;align-items:center' }, r, out));
-      })()));
+      slider('Largest tiles shown', 'tiles', 10, 120, 5)));
     const crumbs = [];
     for (let n = rootNode; n; n = n.parent != null ? T.by.get(n.parent) : null) crumbs.unshift(n);
     root.append(el('nav', { class: 'crumbs', 'aria-label': 'Root folder path' }, crumbs.map((n, i) => [i ? ' › ' : '',
       i === crumbs.length - 1 ? el('strong', null, n.node) : el('button', { class: 'link', type: 'button', onclick: () => go({ root: n.node }) }, n.node)])));
-    root.append(el('div', { class: 'legend' }, PF_CLASSES.map(([name, pf, v]) => el('span', null, el('span', { class: 'sw', style: `background:${css(v)}` }), `${name} (${pf})`)),
-      el('span', null, el('span', { class: 'sw', style: `background:${css('--pf-none')}` }), 'no firm units')));
+    root.append(pfLegend());
+    // folder rules: tiles of folders outside the included subsystems are pale.
+    let dim = null, dimNote = '';
+    if (FOLDER_RULE(S.rule)) {
+      const inc = included(), names = namesOf();
+      const incNames = [...inc].map((i) => names[i]);
+      const all = new Set(rows().map((r) => r.name));
+      if (inc.size < present().size) {
+        const prefixes = incNames.map((n) => (n.endsWith('/(other)') ? n.slice(0, -8) : n));
+        dim = (n) => !prefixes.some((p) => n.node === p || n.node.startsWith(p + '/') || (p.startsWith(n.node + '/') && !all.has(n.node)));
+        dimNote = ` Pale tiles hold no included subsystem of ${S.rule}.`;
+      }
+    } else dimNote = ` The tree follows folders, not ${S.rule}, so the selection does not change it.`;
     const box = el('div', { class: 'heattree' });
     root.append(box);
     const N = +S.tiles;
@@ -805,230 +1388,24 @@
     leaves.sort((a, b) => b.n.units - a.n.units);
     const shown = leaves.slice(0, N);
     const W = Math.max(320, box.clientWidth || root.clientWidth || 900), H = Math.round(Math.max(360, Math.min(720, W * 0.58)));
-    const svg = svgEl('svg', { viewBox: `0 0 ${W} ${H}`, role: 'img', 'aria-label': `Treemap of ${rootNode.node}` });
-    const cls = S.col === 'firm' ? 'firm_pf_class' : 'person_pf_class';
-    const drawLeaf = (d) => {
-      const n = d.n;
-      const [fill, ink] = pfColour(n[cls]);
-      const clickable = T.kids.has(n.node) && n.depth <= 2;
-      const r = svgEl('rect', { class: 'tile-r' + (clickable ? ' click' : ''), x: d.x, y: d.y, width: Math.max(0, d.w), height: Math.max(0, d.h), fill },
-        svgEl('title', null, `${n.node}\nunits ${fInt(n.units)} (${fPct(n.units / rootNode.units)} of the root)\nperson PF ${fInt(n.person_pf)} (${n.person_pf_class || '–'}) · firm PF ${fInt(n.firm_pf)} (${n.firm_pf_class || '–'})\npersons ${fInt(n.person_holders)} · firms ${fInt(n.firm_holders)} · firm coverage ${fPct(n.firm_coverage)}\nlargest firm ${n.top_firm || '–'} (${fPct(n.top_firm_share)} of firm units)`));
-      if (clickable) r.addEventListener('click', () => go({ root: n.node }));
-      svg.append(r);
-      if (d.w > 54 && d.h > 28) {
-        const name = n.node.split('/').pop() || n.node;
-        const maxCh = Math.floor((d.w - 8) / 6.6);
-        svg.append(svgEl('text', { x: d.x + 4, y: d.y + 14, fill: ink, 'font-size': 11.5, 'font-weight': 600, 'pointer-events': 'none' }, name.length > maxCh ? name.slice(0, maxCh - 1) + '…' : name),
-          svgEl('text', { x: d.x + 4, y: d.y + 27, fill: ink, 'font-size': 10.5, 'pointer-events': 'none' }, `PF ${fInt(n.person_pf)} → ${fInt(n.firm_pf)}`));
-      }
-    };
-    if (levels === '2') {
-      const gm = new Map();
-      for (const d of shown) { if (!gm.has(d.g)) gm.set(d.g, []); gm.get(d.g).push(d); }
-      const gl = squarify([...gm.entries()].map(([g, ls]) => ({ g, ls, value: ls.reduce((s, d) => s + d.n.units, 0) })).sort((a, b) => b.value - a.value), 0, 0, W, H);
-      for (const g of gl) {
-        const head = g.h > 40 && g.w > 50 ? 16 : 0;
-        svg.append(svgEl('rect', { x: g.x, y: g.y, width: g.w, height: g.h, fill: css('--surface'), stroke: css('--ink'), 'stroke-width': 1.2 }));
-        if (head) svg.append(svgEl('text', { x: g.x + 4, y: g.y + 12, 'font-size': 11, 'font-weight': 700, fill: css('--ink'), 'pointer-events': 'none' }, g.g.split('/').pop()));
-        for (const d of squarify(g.ls.map((d) => Object.assign(d, { value: d.n.units })), g.x + 1, g.y + head + 1, g.w - 2, g.h - head - 2)) drawLeaf(d);
-      }
-    } else {
-      for (const d of squarify(shown.map((d) => Object.assign(d, { value: d.n.units })), 0, 0, W, H)) drawLeaf(d);
-    }
-    box.append(svg);
+    box.append(treemap(shown, W, H, { label: `Treemap of ${rootNode.node}`, total: rootNode.units, dim, onSelect: (n) => go({ root: n.node }), clickable: (n) => T.kids.has(n.node) && n.depth <= 2 }));
     const shownUnits = shown.reduce((s, d) => s + d.n.units, 0);
-    root.append(el('p', { class: 'caption' }, `${shown.length} of ${leaves.length} folders are shown; they hold ${fPct(shownUnits / rootNode.units)} of the units of ${rootNode.node}. Select a tile to make it the root. Hover a tile for its numbers.`));
+    root.append(el('p', { class: 'caption' }, `${shown.length} of ${leaves.length} folders are shown; they hold ${fPct(shownUnits / rootNode.units)} of the units of ${rootNode.node}. Select a tile to make it the root. Hover a tile for its numbers.` + dimNote));
     root.append(el('details', null, el('summary', { class: 'small', text: 'Table of the shown tiles' }),
-      table([{ key: 'node', label: 'folder', cls: 'mono' }, { key: 'units', label: 'units', num: true, fmt: fInt },
-        { key: 'share', label: 'share of the root', num: true, fmt: (x) => fPct(x) },
-        { key: 'person_pf', label: 'person PF', num: true, fmt: fInt }, { key: 'person_pf_class', label: 'person class' },
-        { key: 'firm_pf', label: 'firm PF', num: true, fmt: fInt }, { key: 'firm_pf_class', label: 'firm class' },
-        { key: 'firm_coverage', label: 'firm coverage', num: true, fmt: (x) => fPct(x) }, { key: 'top_firm', label: 'largest firm' }],
-      shown.map((d) => Object.assign({}, d.n, { share: d.n.units / rootNode.units })))));
+      table(treeCols().concat([{ key: 'sub', label: 'subsystem page', cell: (x) => (rowByName(x.node) ? subLink(x.node, 'open') : '–') }]), shown.map((d) => d.n))));
     const ex = shown[0] && shown[0].n;
     root.append(notes({
       shows: 'A treemap of the folders under the root folder. Each tile is one folder. The data comes from the tree tables of KOTA, which give each folder its units and its Pony Factor on both layers.',
       read: [
         'The area of a tile is its units. The colour is the PF class of Pilone et al. (ICSME 2026, Section III): Hoarded (PF 1), Transitioning (PF 2), Team (PF 3 to 5), Community (PF more than 5). The background colour means that the folder has no firm units. The second label line is person PF → firm PF.',
         'With two levels, each framed group is a folder one level below the root, and its tiles are the folders under it. The view shows only the largest tiles (the slider), so the areas add up to the shown units only.',
+        'Under a folder rule (top-dir-2, adaptive-dir), the tiles of folders that hold no included subsystem are pale. Under the other rules the selection does not change this view.',
         ex ? `Example: ${ex.node} has ${fInt(ex.units)} units; ${fInt(ex.person_pf)} persons and ${fInt(ex.firm_pf)} firms hold half of them.` : '',
       ],
-      computed: computedCommon({ noRule: true, noExpert: true, noSource: true }).concat([
-        `Source: ${R().meta.sources.tree.join(', ')}.`,
+      computed: computedCommon({ noRule: true, noExpert: true, noSource: true, noSel: true }).concat([
+        `Source: ${(R().meta.sources.tree || []).join(', ')}.`,
         'The PF of a folder is the fewest holders whose units reach 50% of the units of the folder, with the units summed over all files below it. The firm PF leaves out the pseudo holders. The tree goes 3 levels below the root of the source tree.']),
       limits: [1, 6, 11],
-    }));
-  };
-
-  // ---- concentration curves ----
-  function curvePoints(name, base) {
-    const r = byName(name);
-    const pc = personCurve(name), fc = firmCurve(name);
-    const out = [];
-    if (pc) for (let j = 0; j < pc.k.length; j++) out.push({ who: 'persons', k: pc.k[j], s: pc.s[j] / 10000, n: pc.n });
-    if (fc) {
-      const f = base === 'all' && r ? r.coverage : 1;
-      for (let j = 0; j < fc.k.length; j++) out.push({ who: 'firms', k: fc.k[j], s: fc.s[j] / 10000 * f, n: fc.n });
-    }
-    return out;
-  }
-  V.curves = (root) => {
-    root.append(el('h1', { text: 'Concentration curves' }),
-      el('p', { class: 'lede', text: 'The top-k curve of each chosen subsystem, for persons and for firms, and the top end of the Lorenz curve.' }),
-      subsetPicker(true),
-      el('div', { class: 'controls' },
-        seg('Firm curve base', 'base', [['firm', 'firm units only'], ['all', 'all units']]),
-        (() => {
-          const r = el('input', { type: 'range', min: 1, max: 10, step: 0.5, value: S.zoom, 'aria-label': 'Lorenz zoom' });
-          const out = el('output', null, S.zoom + '%');
-          r.addEventListener('input', () => { out.textContent = r.value + '%'; });
-          r.addEventListener('change', () => go({ zoom: r.value }, false));
-          return el('label', { class: 'ctl' }, 'Lorenz zoom: the largest holders', el('span', { style: 'display:flex;gap:8px;align-items:center' }, r, out));
-        })()));
-    const names = chosenSubs();
-    root.append(el('h2', { text: 'Top-k curves' }));
-    const g = el('div', { class: 'grid2' });
-    root.append(g);
-    for (const name of names) {
-      const r = byName(name);
-      const pts = curvePoints(name, S.base);
-      const box = chartBox();
-      g.append(box);
-      if (!pts.length || !r) { box.append(el('p', { class: 'caption', text: `${name}: no curve (fewer than ${fInt(R().curve_floor)} units).` })); continue; }
-      const nmax = Math.max(...pts.map((p) => p.n));
-      const log = nmax > 50;
-      const marks = [{ who: 'persons', k: r.pony, y: 0.5, label: `Pony Factor ${fInt(r.pony)}` }];
-      if (S.base === 'firm') marks.push({ who: 'firms', k: r.f_ef, y: 0.5, label: `Elephant Factor ${fInt(r.f_ef)}` });
-      vl(box, { height: 250, title: { text: name, subtitle: `${fInt(r.p_holders)} persons · ${fInt(r.f_holders)} firms · firm coverage ${fPct(r.coverage)}` },
-        layer: [
-          { data: { values: [{ y: 0.5 }] }, mark: { type: 'rule', strokeDash: [2, 3], color: css('--mute') }, encoding: { y: { field: 'y', type: 'quantitative' } } },
-          { data: { values: pts }, mark: { type: 'line', strokeWidth: 2 },
-            encoding: { x: { field: 'k', type: 'quantitative', scale: { type: log ? 'log' : 'linear', domain: [1, nmax], nice: false }, title: `k, the number of largest holders${log ? ' (log scale)' : ''}` },
-              y: { field: 's', type: 'quantitative', scale: { domain: [0, 1] }, axis: { format: '.0%' }, title: S.base === 'all' ? 'share of all units' : 'share of the units of the layer' },
-              color: { field: 'who', type: 'nominal', scale: COLOR_LAYER(), legend: { orient: 'bottom', title: null } },
-              tooltip: [{ field: 'who', title: 'layer' }, { field: 'k', title: 'k' }, { field: 's', title: 'share', format: '.1%' }] } },
-          { data: { values: marks }, mark: { type: 'point', filled: true, size: 70, stroke: css('--surface'), strokeWidth: 2, opacity: 1 },
-            encoding: { x: { field: 'k', type: 'quantitative' }, y: { field: 'y', type: 'quantitative' }, color: { field: 'who', type: 'nominal', scale: COLOR_LAYER() },
-              tooltip: [{ field: 'label', title: 'value' }] } },
-          { data: { values: marks }, mark: { type: 'text', align: 'left', dx: 6, dy: -9 },
-            encoding: { x: { field: 'k', type: 'quantitative' }, y: { field: 'y', type: 'quantitative' }, text: { field: 'label' } } },
-        ] });
-    }
-    root.append(el('h2', { text: `Lorenz curve, the largest ${S.zoom}% of the holders` }));
-    const g2 = el('div', { class: 'grid2' });
-    root.append(g2);
-    const z = +S.zoom / 100;
-    for (const name of names) {
-      const r = byName(name);
-      const box = chartBox();
-      g2.append(box);
-      const pc = personCurve(name), fc = firmCurve(name);
-      if (!pc && !fc) continue;
-      const pts = [];
-      const add = (c, who) => {
-        if (!c) return;
-        pts.push({ who, x: 1, y: 1, k: 0 });
-        for (let j = 0; j < c.k.length; j++) {
-          const x = 1 - c.k[j] / c.n;
-          pts.push({ who, x, y: 1 - c.s[j] / 10000, k: c.k[j] });
-          if (x < 1 - z) break;
-        }
-      };
-      add(pc, 'persons'); add(fc, 'firms');
-      const ymin = Math.min(...pts.filter((p) => p.x >= 1 - z - 1e-9).map((p) => p.y));
-      vl(box, { height: 230, title: { text: name, subtitle: r ? `Gini: persons ${fNum(r.p_gini, 3)} · firms ${fNum(r.f_gini, 3)}` : '' },
-        data: { values: pts }, mark: { type: 'line', strokeWidth: 2, clip: true, point: false },
-        encoding: { x: { field: 'x', type: 'quantitative', scale: { domain: [1 - z, 1], nice: false }, axis: { format: '.0%' }, title: 'share of the holders, smallest first' },
-          y: { field: 'y', type: 'quantitative', scale: { domain: [Math.max(0, Math.floor(ymin * 20) / 20), 1], nice: false }, axis: { format: '.0%' }, title: 'share of the units held up to x' },
-          color: { field: 'who', type: 'nominal', scale: COLOR_LAYER(), legend: { orient: 'bottom', title: null } },
-          tooltip: [{ field: 'who', title: 'layer' }, { field: 'k', title: 'largest holders left out' }, { field: 'x', format: '.2%', title: 'x' }, { field: 'y', format: '.1%', title: 'y' }] } });
-    }
-    root.append(maintSection(names));
-    const ex = byName(names.find((n) => n !== '(all)') || names[0]);
-    root.append(notes({
-      shows: 'For each chosen subsystem, the share of its units that the k largest holders hold together (the top-k curve), for persons and for firms. Under it, the top end of the Lorenz curve: the part with the largest holders.',
-      read: [
-        'In the top-k chart, the x axis is k, the number of largest holders; it uses a log scale when the subsystem has more than 50 holders. The y axis is the share of the units that these k holders hold. Blue is persons and orange is firms. The dotted line is 50%. The marked k on the person curve is the Pony Factor; the marked k on the firm curve is the Elephant Factor. With “all units”, the firm curve uses the share of all units, so it stops at the firm coverage, and the Elephant Factor mark is not shown.',
-        `In the Lorenz chart, the x axis is the share of the holders, smallest first, from 100% minus the zoom to 100%. The y axis is the share of the units that the holders up to x hold. The drop from 100% at the right edge is the share of the largest holders.`,
-        ex ? `Example: in ${ex.name}, ${fInt(ex.pony)} persons hold half of the units (Pony Factor) and ${fInt(ex.f_ef)} firms hold half of the firm units (Elephant Factor).` : '',
-      ],
-      computed: computedCommon({ noExpert: true }).concat([
-        `Each curve keeps the first ${10} ranks and then one rank for each of 200 steps of log(k) / log(n), with n the number of holders; the line joins these points. The person curve uses the share of all units; the firm curve uses the share of firm units (pseudo holders left out). Curves exist for the subsystems with at least ${fInt(R().curve_floor)} units.`,
-        'The Pony Factor and the Elephant Factor marks are the values of the KOTA metrics table, not values read from the curve.',
-        'The Lorenz curve is the top-k curve seen from the other end: x = 1 − k / n and y = 1 − share of the k largest holders.']),
-      limits: [6, 7, 11],
-    }));
-  };
-
-  // ---- concentration measures ----
-  const MEAS = { hhi: ['HHI', 'p_hhi', 'f_hhi', [0, 1]], gini: ['Gini', 'p_gini', 'f_gini', [0, 1]], eff: ['effective holders', 'p_eff', 'f_eff', null],
-    cr1: ['CR1', 'p_cr1', 'f_cr1', [0, 1]], cr4: ['CR4', 'p_cr4', 'f_cr4', [0, 1]], cr10: ['CR10', 'p_cr10', 'f_cr10', [0, 1]] };
-  V.measures = (root) => {
-    root.append(el('h1', { text: 'Concentration measures' }),
-      el('p', { class: 'lede', text: 'CR1, CR4 and CR10, HHI, effective holders and Gini, for persons and for firms.' }),
-      subsetPicker(false));
-    const names = chosenSubs();
-    const sel = names.map((n) => byName(n)).filter(Boolean);
-    const crs = [];
-    for (const r of sel) for (const [lab, k] of [['CR1', 'cr1'], ['CR4', 'cr4'], ['CR10', 'cr10']]) {
-      crs.push({ sub: r.name, cr: lab, who: 'persons', v: r['p_' + k] }, { sub: r.name, cr: lab, who: 'firms', v: r['f_' + k] });
-    }
-    const c = chartBox();
-    root.append(el('h2', { text: 'Concentration ratios of the chosen subsystems' }), c);
-    vl(c, { data: { values: crs }, height: Math.max(60, sel.length * 44),
-      mark: { type: 'bar', cornerRadiusEnd: 2 },
-      encoding: { y: { field: 'sub', type: 'nominal', title: null, sort: names }, yOffset: { field: 'who', sort: ['persons', 'firms'] },
-        x: { field: 'v', type: 'quantitative', scale: { domain: [0, 1] }, axis: { format: '.0%' }, title: 'share of the units' },
-        column: { field: 'cr', type: 'nominal', sort: ['CR1', 'CR4', 'CR10'], title: null },
-        color: { field: 'who', type: 'nominal', scale: COLOR_LAYER(), legend: { orient: 'bottom', title: null } },
-        tooltip: [{ field: 'sub', title: 'subsystem' }, { field: 'who', title: 'layer' }, { field: 'cr', title: 'measure' }, { field: 'v', title: 'value', format: '.1%' }] },
-      width: 180, autosize: { type: 'pad' } });
-    root.append(table([{ key: 'name', label: 'subsystem', cls: 'name' },
-      { key: 'p_holders', label: 'persons', num: true, fmt: fInt }, { key: 'f_holders', label: 'firms', num: true, fmt: fInt },
-      { key: 'p_cr1', label: 'CR1 p', num: true, fmt: (x) => fPct(x) }, { key: 'f_cr1', label: 'CR1 f', num: true, fmt: (x) => fPct(x) },
-      { key: 'p_cr4', label: 'CR4 p', num: true, fmt: (x) => fPct(x) }, { key: 'f_cr4', label: 'CR4 f', num: true, fmt: (x) => fPct(x) },
-      { key: 'p_cr10', label: 'CR10 p', num: true, fmt: (x) => fPct(x) }, { key: 'f_cr10', label: 'CR10 f', num: true, fmt: (x) => fPct(x) },
-      { key: 'p_hhi', label: 'HHI p', num: true, fmt: (x) => fNum(x, 4) }, { key: 'f_hhi', label: 'HHI f', num: true, fmt: (x) => fNum(x, 4) },
-      { key: 'p_eff', label: 'eff. p', num: true, fmt: (x) => fNum(x, 1) }, { key: 'f_eff', label: 'eff. f', num: true, fmt: (x) => fNum(x, 1) },
-      { key: 'p_gini', label: 'Gini p', num: true, fmt: (x) => fNum(x, 3) }, { key: 'f_gini', label: 'Gini f', num: true, fmt: (x) => fNum(x, 3) }], sel));
-    const [lab, pk, fk, dom] = MEAS[S.meas];
-    const min = +S.min;
-    const pts = subRows().filter((r) => r.units >= min && isNum(r[pk]) && isNum(r[fk]));
-    root.append(el('h2', { text: `${lab}: persons against firms, all subsystems of the rule` }),
-      el('div', { class: 'controls' }, selectCtl('Measure', 'meas', Object.entries(MEAS).map(([k, v]) => [k, v[0]])), minCtl()));
-    const c2 = chartBox('chart tall');
-    root.append(c2);
-    const hi = new Set(names);
-    const mx = dom ? dom[1] : Math.max(1, ...pts.map((r) => Math.max(r[pk], r[fk])));
-    vl(c2, { height: 400, layer: [
-      { data: { values: [{ x: 0, y: 0 }, { x: mx, y: mx }] }, mark: { type: 'line', strokeDash: [4, 4], color: css('--mute'), strokeWidth: 1 },
-        encoding: { x: { field: 'x', type: 'quantitative' }, y: { field: 'y', type: 'quantitative' } } },
-      { data: { values: pts.map((r) => ({ name: r.name, x: r[pk], y: r[fk], chosen: hi.has(r.name) ? 'chosen' : 'other', sz: hi.has(r.name) ? 110 : 18, persons: r.p_holders, firms: r.f_holders })) },
-        mark: { type: 'circle', stroke: css('--surface'), strokeWidth: 0.8 },
-        encoding: { x: { field: 'x', type: 'quantitative', scale: dom ? { domain: dom } : { zero: true }, title: `person ${lab}` },
-          y: { field: 'y', type: 'quantitative', scale: dom ? { domain: dom } : { zero: true }, title: `firm ${lab}` },
-          color: { field: 'chosen', type: 'nominal', scale: { domain: ['chosen', 'other'], range: [css('--firms'), css('--mute')] }, legend: null },
-          size: { field: 'sz', type: 'quantitative', scale: null, legend: null },
-          order: { field: 'chosen', sort: 'descending' },
-          tooltip: [{ field: 'name', title: 'subsystem' }, { field: 'x', title: `person ${lab}`, format: '.3f' }, { field: 'y', title: `firm ${lab}`, format: '.3f' },
-            { field: 'persons', title: 'persons', format: ',' }, { field: 'firms', title: 'firms', format: ',' }] } },
-      { data: { values: pts.filter((r) => hi.has(r.name)).map((r) => ({ name: r.name, x: r[pk], y: r[fk] })) }, mark: { type: 'text', align: 'left', dx: 7, dy: -6 },
-        encoding: { x: { field: 'x', type: 'quantitative' }, y: { field: 'y', type: 'quantitative' }, text: { field: 'name' } } },
-    ] });
-    root.append(el('p', { class: 'caption' }, `${fInt(pts.length)} subsystems. The chosen subsystems are orange, with their names.`));
-    root.append(maintSection(names));
-    const ex = sel.find((r) => r.name !== '(all)') || sel[0];
-    root.append(notes({
-      shows: 'The concentration ratios CR1, CR4 and CR10 of the chosen subsystems, a table of all concentration measures of these subsystems, and a scatter plot of one measure on the person layer against the same measure on the firm layer for all subsystems of the rule.',
-      read: [
-        'CRk is the share of the units that the k largest holders hold. For persons, the share is of all units; for firms, it is of firm units. In the bar chart, each column is one CR, each row one subsystem; blue is persons and orange is firms.',
-        'HHI is on the 0-1 scale: 1 means that one holder has all units. Effective holders = 1 / HHI. Gini 0: all holders have equal units; Gini near 1: few holders have almost all units. In the scatter plot, both axes are linear; the dashed line is person value = firm value.',
-        ex ? `Example: in ${ex.name}, the largest person holds ${fPct(ex.p_cr1)} of the units and the largest firm holds ${fPct(ex.f_cr1)} of the firm units; the 10 largest firms hold ${fPct(ex.f_cr10)}.` : '',
-      ],
-      computed: computedCommon({ noExpert: true }).concat([
-        'HHI = sum of the squared shares of the holders. Gini = 2 Σ(i·v_i) / (n Σ v) − (n + 1) / n, with the units v sorted from smallest to largest. CRk comes from the holders table: the k largest holders by units, ties broken by holder id.',
-        'These measures use units only; the expert rule does not change them. HHI and CRk are plain concentration measures here, with no thresholds.']),
-      limits: [6, 7, 8],
     }));
   };
 
@@ -1036,130 +1413,175 @@
   function orgTables() {
     const o = R().orgs;
     if (!o || !o.tables) return null;
-    return o.tables[comboKey()] || null;
+    return o.tables[comboKey()] || o.tables[['cregit-tokens', S.ident, S.aff].join('|')] || null;
   }
   V.orgs = (root) => {
     root.append(el('h1', { text: 'Organizations' }));
+    const a = selectionAgg();
     const T = orgTables();
-    if (!T || !T.org_summary) {
-      root.append(placeholder('The organization tables are not in this file',
-        [`This build has no organization tables for ${comboKey()}. The stage kota.stages.orgs writes them to runs/${R().tag}/orgs/<affiliation>/.`,
-          `Rebuild the file when they exist: python -m kota.site.build --release ${R().tag} --out <file>.`]));
-      root.append(notes({ shows: 'One organization at a time: its share of the kernel, its subsystems, its persons, its DOA author files and its activity.', read: 'This section has no data in this build.', computed: computedCommon({ noRule: true, noExpert: true, noSource: true }), limits: [5, 6, 8, 13] }));
-      return;
+    const summ = new Map();
+    if (T && T.org_summary) {
+      const sm = T.org_summary;
+      for (let i = 0; i < sm.org_id.length; i++) { const o = {}; for (const c of Object.keys(sm)) o[c] = sm[c][i]; summ.set(o.org_id, o); }
     }
-    const sm = T.org_summary;
-    const n = sm.org_id.length;
-    const orgs = [];
-    for (let i = 0; i < n; i++) { const o = {}; for (const c of Object.keys(sm)) o[c] = sm[c][i]; orgs.push(o); }
-    orgs.sort((a, b) => b.tokens - a.tokens);
-    root.append(el('p', { class: 'lede' }, `${fInt(orgs.filter((o) => o.is_firm).length)} firms and ${fInt(orgs.filter((o) => !o.is_firm).length)} pseudo holders of ${S.aff} hold units at ${R().tag}.`));
-    const dl = el('datalist', { id: 'orgnames' }, orgs.map((o) => el('option', { value: o.name || o.org_id })));
+    // firms of the selection
+    const subsOf = new Map();
+    for (const r of a.list) {
+      const fa = firmsOf(r.i);
+      for (let j = 0; j < fa.length; j += 2) subsOf.set(fa[j], (subsOf.get(fa[j]) || 0) + 1);
+    }
+    const firms = a.ranked.map(([f, u], j) => ({ rank: j + 1, idx: f, id: R().firm_ids[f], name: firmName(R(), f), units: u, share: u / (a.firmUnits || 1), all: u / (a.units || 1), subs: subsOf.get(f) || 0 }));
+    root.append(el('p', { class: 'lede' }, `${fInt(firms.length)} firms of ${S.aff} hold units in the ${fInt(a.n)} included subsystems (${ruleLabel(S.rule)}, ${R().tag}).`));
+    const dl = el('datalist', { id: 'orgnames' }, firms.map((o) => el('option', { value: o.name })));
     const inp = el('input', { type: 'search', list: 'orgnames', placeholder: 'Type an organization name', style: 'width:min(28em,100%)', value: '' });
     const choose = () => {
       const v = inp.value.trim().toLowerCase();
-      const hit = orgs.find((o) => (o.name || '').toLowerCase() === v || o.org_id === v);
-      if (hit) go({ org: hit.org_id });
+      const hit = firms.find((o) => o.name.toLowerCase() === v || o.id === v);
+      if (hit) go({ org: hit.id });
     };
     inp.addEventListener('change', choose);
     inp.addEventListener('keydown', (e) => { if (e.key === 'Enter') choose(); });
     root.append(el('div', { class: 'controls' }, el('label', { class: 'ctl' }, 'Organization', inp), dl,
-      S.org ? el('button', { type: 'button', onclick: () => go({ org: '' }) }, 'Back to the list') : null,
-      seg('Activity measure', 'om', [['commits', 'commits'], ['persons', 'persons'], ['files', 'files']])));
-    const o = orgs.find((x) => x.org_id === S.org);
-    const orgCols = [
-      { key: 'rank', label: 'rank', num: true, fmt: fInt },
-      { key: 'name', label: 'organization', cls: 'name', cell: (x) => el('button', { class: 'link', type: 'button', onclick: () => go({ org: x.org_id }) }, x.name || x.org_id) },
-      { key: 'kind', label: 'kind', fmt: (x, r) => (r.is_firm ? x || 'firm' : 'pseudo holder') },
-      { key: 'tokens', label: 'units', num: true, fmt: fInt }, { key: 'share', label: 'share of the kernel', num: true, fmt: (x) => fPct(x, 2) },
-      { key: 'share_firm', label: 'share of firm units', num: true, fmt: (x) => fPct(x, 2) },
-      { key: 'persons', label: 'persons', num: true, fmt: fInt }, { key: 'files', label: 'files', num: true, fmt: fInt },
-      { key: 'doa_files', label: 'DOA author files', num: true, fmt: fInt },
-      { key: 'firm_tf_order', label: 'firm-TF order', num: true, fmt: fInt, title: 'the step of the kernel firm-TF loop that removes this firm' },
-    ];
+      S.org ? el('button', { type: 'button', onclick: () => go({ org: '' }) }, 'Back to the list') : null));
+    const o = firms.find((x) => x.id === S.org) || (S.org ? { id: S.org, name: firmLabel(R(), S.org), idx: R().firm_ids.indexOf(S.org), units: 0, share: 0, all: 0, subs: 0 } : null);
     if (!o) {
-      root.append(el('h2', { text: 'Organizations by units' }), table(orgCols, orgs.slice(0, 60)),
-        el('p', { class: 'caption', text: `The 60 largest of ${fInt(orgs.length)}. Type a name to open any organization.` }));
+      root.append(el('h2', { text: 'Firms of the selection by units' }),
+        table([{ key: 'rank', label: 'rank', num: true },
+          { key: 'name', label: 'firm', cls: 'name', cell: (x) => el('button', { class: 'link', type: 'button', onclick: () => go({ org: x.id }) }, x.name) },
+          { key: 'units', label: 'units in the selection', num: true, fmt: fInt }, { key: 'share', label: 'share of the firm units', num: true, fmt: (x) => fPct(x, 2) },
+          { key: 'all', label: 'share of all units', num: true, fmt: (x) => fPct(x, 2) }, { key: 'subs', label: 'included subsystems with units', num: true, fmt: fInt },
+          { key: 'kt', label: `kernel-wide share (all files)`, num: true, cell: (x) => { const s = summ.get(x.id); return s ? fPct(s.share, 2) : '–'; } }], firms.slice(0, 60)),
+        el('p', { class: 'caption', text: `The 60 largest of ${fInt(firms.length)} firms. Type a name to open any firm. Pseudo holders are not firms; their shares are on the overview and the subsystem pages.` }));
+      if (a.ranked.length) {
+        const c = chartBox();
+        root.append(el('h3', { text: 'Share of the firm units of the selection held by the k largest firms' }), c);
+        let cum = 0;
+        const pts = a.ranked.slice(0, 50).map(([, u], j) => { cum += u; return { k: j + 1, s: cum / a.firmUnits }; });
+        vl(c, { height: 200, data: { values: pts }, mark: { type: 'line', point: { size: 20 }, color: css('--firms') },
+          encoding: { x: { field: 'k', type: 'quantitative', title: 'k, the number of largest firms' }, y: { field: 's', type: 'quantitative', scale: { domain: [0, 1] }, axis: { format: '.0%' }, title: 'share of the firm units' },
+            tooltip: [{ field: 'k' }, { field: 's', format: '.1%', title: 'share' }] } });
+      }
     } else {
-      root.append(el('h2', { text: o.name || o.org_id }),
-        el('p', { class: 'caption' }, [o.is_firm ? (o.kind || 'firm') : 'pseudo holder (not a firm)', o.sector ? `sector ${o.sector}` : null, o.country ? `country ${o.country}` : null,
-          o.parent_id && o.parent_id !== o.org_id ? `parent ${o.parent_id}` : null, `id ${o.org_id}`].filter(Boolean).join(' · ')),
-        el('div', { class: 'tiles' },
-          tile(fInt(o.tokens), 'units'), tile(fPct(o.share, 2), 'share of the kernel units'),
-          tile(o.is_firm ? fPct(o.share_firm, 2) : '–', 'share of the firm units'),
-          tile(fInt(o.rank), 'rank, all holders'), tile(o.is_firm ? fInt(o.rank_firm) : '–', 'rank, firms'),
-          tile(fInt(o.persons), 'persons'), tile(fInt(o.files), 'files'),
-          'subsystems_maintainers_list' in o ? tile(fInt(o.subsystems_maintainers_list), 'MAINTAINERS lists') : null,
-          'subsystems_maintainers_section' in o ? tile(fInt(o.subsystems_maintainers_section), 'MAINTAINERS sections') : null,
-          tile(fInt(o.doa_files), 'DOA author files'),
-          tile(o.in_firm_tf ? `yes, step ${fInt(o.firm_tf_order)}` : 'no', 'in the kernel firm-TF')));
-      const act = T.org_activity;
-      const tagDate = R().orgs.stats && R().orgs.stats.tag_time ? R().orgs.stats.tag_time.slice(0, 10) : '9999';
-      const pts = [];
-      if (act) for (let i = 0; i < act.org_id.length; i++) {
-        if (act.org_id[i] !== o.org_id) continue;
-        const m = act.month[i];
-        if (m < '2005-04-01' || m > tagDate) continue;
-        pts.push({ month: m, v: act[S.om][i] });
+      const s = summ.get(o.id);
+      root.append(el('h2', { text: o.name }),
+        el('p', { class: 'caption' }, [s ? (s.is_firm ? (s.kind || 'firm') : 'pseudo holder (not a firm)') : 'firm', s && s.sector ? `sector ${s.sector}` : null, s && s.country ? `country ${s.country}` : null,
+          s && s.parent_id && s.parent_id !== o.id ? `parent ${s.parent_id}` : null, `id ${o.id}`].filter(Boolean).join(' · ')),
+        el('h3', { text: 'In the selection' }),
+        el('div', { class: 'tiles' }, tile(fInt(o.units), 'units'), tile(fPct(o.share, 2), 'share of the firm units'), tile(fPct(o.all, 2), 'share of all units'),
+          tile(o.rank ? fInt(o.rank) : '–', 'rank among the firms'), tile(fInt(o.subs), 'included subsystems with units')),
+        el('h3', { text: KW }),
+        s ? el('div', { class: 'tiles' },
+          tile(fInt(s.tokens), 'units'), tile(fPct(s.share, 2), 'share of the kernel units'), tile(s.is_firm ? fPct(s.share_firm, 2) : '–', 'share of the firm units'),
+          tile(fInt(s.rank), 'rank, all holders'), tile(s.is_firm ? fInt(s.rank_firm) : '–', 'rank, firms'), tile(fInt(s.persons), 'persons'), tile(fInt(s.files), 'files'),
+          tile(fInt(s.doa_files), 'DOA author files'), tile(s.in_firm_tf ? `yes, step ${fInt(s.firm_tf_order)}` : 'no', 'in the kernel firm-TF'))
+          : el('p', { class: 'caption', text: 'The organization tables of this file have no row for this firm.' }));
+      // its subsystems in the selection
+      const list = [];
+      for (const r of a.list) {
+        const fa = firmsOf(r.i);
+        let t = 0, mine = 0, rank = null;
+        for (let j = 0; j < fa.length; j += 2) { t += fa[j + 1]; if (fa[j] === o.idx) { mine = fa[j + 1]; rank = j / 2 + 1; } }
+        if (mine) list.push({ name: r.name, units: mine, share: mine / (t || 1), all: mine / (r.units || 1), rank, total: r.units });
       }
-      const c = chartBox();
-      root.append(el('h3', { text: `Monthly activity: ${S.om} per month` }), c);
-      if (pts.length) {
-        vl(c, { height: 200, data: { values: pts }, mark: { type: 'bar', color: css('--firms'), width: { band: 0.9 } },
-          encoding: { x: { field: 'month', type: 'temporal', timeUnit: 'yearmonth', title: null, axis: { format: '%Y', tickCount: 'year' } },
-            y: { field: 'v', type: 'quantitative', title: S.om },
-            tooltip: [{ field: 'month', type: 'temporal', timeUnit: 'yearmonth', title: 'month' }, { field: 'v', title: S.om, format: ',' }] } });
-      } else c.append(el('p', { class: 'caption', text: 'No monthly activity for this organization.' }));
-      const rec = T.org_recent;
-      if (rec) {
-        const dims = {};
-        for (let i = 0; i < rec.org_id.length; i++) {
-          if (rec.org_id[i] !== o.org_id || rec.dimension[i] === '(all)') continue;
-          (dims[rec.dimension[i]] = dims[rec.dimension[i]] || []).push({ area: rec.area[i], commits: rec.commits[i], files: rec.files[i] });
+      list.sort((x, y) => y.units - x.units);
+      root.append(el('h3', { text: `Its included subsystems (${fInt(list.length)}), by its units` }),
+        list.length ? table([{ key: 'name', label: 'subsystem', cls: 'name', cell: (x) => subLink(x.name) },
+          { key: 'units', label: 'its units', num: true, fmt: fInt }, { key: 'share', label: 'share of the firm units', num: true, fmt: (x) => fPct(x, 2) },
+          { key: 'all', label: 'share of all units', num: true, fmt: (x) => fPct(x, 2) }, { key: 'rank', label: 'rank among firms', num: true, fmt: fInt },
+          { key: 'total', label: 'units of the subsystem', num: true, fmt: fInt }], list.slice(0, 100)) : el('p', { class: 'caption', text: 'No included subsystem.' }),
+        list.length > 100 ? el('p', { class: 'caption', text: `The 100 largest of ${fInt(list.length)}.` }) : null);
+      if (T) {
+        const act = T.org_activity;
+        const tagDate = R().orgs.stats && R().orgs.stats.tag_time ? R().orgs.stats.tag_time.slice(0, 10) : '9999';
+        const pts = [];
+        if (act) for (let i = 0; i < act.org_id.length; i++) {
+          if (act.org_id[i] !== o.id) continue;
+          const m = act.month[i];
+          if (m < '2005-04-01' || m > tagDate) continue;
+          pts.push({ month: m, v: act[S.om][i] });
         }
-        const allRow = (() => { for (let i = 0; i < rec.org_id.length; i++) if (rec.org_id[i] === o.org_id && rec.dimension[i] === '(all)') return rec; return null; })();
-        root.append(el('h3', { text: 'Most committed areas in the last 12 months before the tag' }));
-        const g = el('div', { class: 'grid2' });
-        root.append(g);
-        for (const [dim, list] of Object.entries(dims)) {
-          list.sort((a, b) => b.commits - a.commits);
-          g.append(el('div', null, el('p', { class: 'small muted', text: ruleLabel(dim) }),
-            table([{ key: 'area', label: 'area', cls: 'name' }, { key: 'commits', label: 'commits', num: true, fmt: fInt }, { key: 'files', label: 'files', num: true, fmt: fInt }], list)));
+        const c = chartBox();
+        root.append(el('h3', { text: `Monthly activity, ${KW}` }), el('div', { class: 'controls' }, seg('Activity measure', 'om', [['commits', 'commits'], ['persons', 'persons'], ['files', 'files']])), c);
+        if (pts.length) {
+          vl(c, { height: 200, data: { values: pts }, mark: { type: 'bar', color: css('--firms'), width: { band: 0.9 } },
+            encoding: { x: { field: 'month', type: 'temporal', timeUnit: 'yearmonth', title: null, axis: { format: '%Y', tickCount: 'year' } },
+              y: { field: 'v', type: 'quantitative', title: S.om },
+              tooltip: [{ field: 'month', type: 'temporal', timeUnit: 'yearmonth', title: 'month' }, { field: 'v', title: S.om, format: ',' }] } });
+        } else c.append(el('p', { class: 'caption', text: 'No monthly activity for this organization.' }));
+        const rec = T.org_recent;
+        if (rec) {
+          const dims = {};
+          for (let i = 0; i < rec.org_id.length; i++) {
+            if (rec.org_id[i] !== o.id || rec.dimension[i] === '(all)') continue;
+            (dims[rec.dimension[i]] = dims[rec.dimension[i]] || []).push({ area: rec.area[i], commits: rec.commits[i], files: rec.files[i] });
+          }
+          root.append(el('h3', { text: `Most committed areas in the last 12 months before the tag, ${KW}` }));
+          const g = el('div', { class: 'grid2' });
+          root.append(g);
+          for (const [dim, l2] of Object.entries(dims)) {
+            l2.sort((x, y) => y.commits - x.commits);
+            g.append(el('div', null, el('p', { class: 'small muted', text: ruleLabel(dim) }),
+              table([{ key: 'area', label: 'area', cls: 'name' }, { key: 'commits', label: 'commits', num: true, fmt: fInt }, { key: 'files', label: 'files', num: true, fmt: fInt }], l2)));
+          }
+          if (!Object.keys(dims).length) root.append(el('p', { class: 'caption', text: 'No commits in the last 12 months.' }));
         }
-        if (!Object.keys(dims).length) root.append(el('p', { class: 'caption', text: allRow ? 'No area data.' : 'No commits in the last 12 months.' }));
-      }
-      const os = T.org_subsystems;
-      if (os) {
-        const list = [];
-        for (let i = 0; i < os.org_id.length; i++) {
-          if (os.org_id[i] !== o.org_id || os.subsystem_rule[i] !== S.rule) continue;
-          list.push({ subsystem: os.subsystem[i], tokens: os.tokens[i], share: os.share[i], share_firm: os.share_firm[i], rank: o.is_firm ? os.rank_firm[i] : os.rank[i], persons: os.persons[i] });
-        }
-        list.sort((a, b) => b.tokens - a.tokens);
-        root.append(el('h3', { text: `Subsystems with the most units of this organization (${ruleLabel(S.rule)})` }),
-          el('div', { class: 'controls' }, selectCtl('Subsystem rule', 'rule', uniq(os.subsystem_rule).map((r) => [r, ruleLabel(r)]))),
-          list.length ? table([{ key: 'subsystem', label: 'subsystem', cls: 'name', cell: (x) => el('a', { href: linkTo({ view: 'subsystems', sub: x.subsystem }), target: '_self' }, x.subsystem) },
-            { key: 'tokens', label: 'units', num: true, fmt: fInt }, { key: 'share', label: 'share of the subsystem', num: true, fmt: (x) => fPct(x, 2) },
-            { key: 'share_firm', label: 'share of its firm units', num: true, fmt: (x) => fPct(x, 2) },
-            { key: 'rank', label: o.is_firm ? 'rank among firms' : 'rank', num: true, fmt: fInt }, { key: 'persons', label: 'persons', num: true, fmt: fInt }], list)
-            : el('p', { class: 'caption', text: 'No subsystem of this rule.' }),
-          el('p', { class: 'caption', text: `At most ${40} subsystems for each rule are in this file.` }));
       }
     }
-    const ex = o || orgs.find((x) => x.is_firm);
-    const st = R().orgs.stats;
+    const st = R().orgs && R().orgs.stats;
     root.append(notes({
-      shows: 'The organizations of the affiliation adapter, with their units, persons, DOA author files and activity. Select one to see its subsystems, its monthly activity and its most committed areas of the last 12 months.',
+      shows: 'The firms of the affiliation adapter in the included subsystems: their units summed over the selection, their shares, and for one firm its included subsystems, its kernel-wide numbers and its activity.',
       read: [
-        'Type a name and press Enter, or select a name in the list. “Share of the kernel” is of all units; “share of firm units” leaves out the pseudo holders. Pseudo holders (independent, free-provider, pre-git-import, unknown) are in the list but are not firms. “Firm-TF order” is the step of the kernel firm-TF loop that removes the firm; it is empty for a firm outside the kernel firm-TF.',
-        'The activity chart counts per month the commits, the persons or the files of the organization in the git history up to the tag. Months before April 2005 (the start of the git history) and placeholder dates such as 1970-01 are not shown (limit 4).',
-        ex ? `Example: ${ex.name || ex.org_id} holds ${fInt(ex.tokens)} units (${fPct(ex.share, 2)} of the kernel) from ${fInt(ex.persons)} persons.` : '',
+        'Type a name and press Enter, or select a name in the table. “Share of the firm units” leaves out the pseudo holders; “share of all units” does not.',
+        `The parts marked “${KW}” come from the organization tables and do not change with the selection. The activity chart counts per month the commits, the persons or the files of the firm in the git history up to the tag; months before April 2005 are not shown.`,
       ],
-      computed: computedCommon({ noRule: true, noExpert: true, noSource: true }).concat([
-        `Source: ${(R().meta.sources.orgs || []).join(', ')} (stage kota.stages.orgs).`,
+      computed: computedCommon({ noExpert: true }).concat([
+        'Units in the selection: the units of the firm summed over the included subsystems (holders table, firm layer). ' + overlapNote(),
+        `Kernel-wide source: ${(R().meta.sources.orgs || []).join(', ') || 'none'} (stage kota.stages.orgs, cregit-tokens).`,
         'DOA author files: the files where the organization is an author under the Degree of Authorship of Avelino et al. (ICPC 2016), applied to firms (a KOTA extension).',
-        st && st.recent_start ? `The last 12 months start at ${new Date(st.recent_start * 1000).toISOString().slice(0, 10)} and end at the tag (${(st.tag_time || '').slice(0, 10)}).` : '']).filter(Boolean),
+        st && st.recent_start ? `The last 12 months start at ${new Date(st.recent_start * 1000).toISOString().slice(0, 10)} and end at the tag (${(st.tag_time || '').slice(0, 10)}).` : '']),
       limits: [4, 5, 6, 8, 13, 14],
+    }));
+  };
+
+  // ---- patch flow ----
+  V.patchflow = (root) => {
+    root.append(el('h1', { text: 'Patch flow' }),
+      el('p', { class: 'lede', text: 'The trees that carry patches into the mainline: which trees merge into which, and how many patches each one carries.' }));
+    const pf = R().patchflow;
+    if (!pf) {
+      root.append(placeholder('No patch flow data in this file', [`This build has no patch flow for ${R().tag}. The builder reads runs/${R().tag}/patchflow/ (the tables trees, tree_patches and authority, a diagram in SVG and a JSON file of nodes and edges) at the next build.`,
+        'When the data is in the file, this page shows the diagram and the tables, and the subsystem page shows the trees that carried the patches of the subsystem.']));
+      root.append(notes({ shows: 'The flow of patches from the subsystem trees into the mainline.', read: 'This page has no data in this build.', computed: computedCommon({ noRule: true, noExpert: true, noSource: true, noSel: true }), limits: [] }));
+      return;
+    }
+    if (pf.svg) {
+      const holder = el('div', { class: 'flow-svg', role: 'img', 'aria-label': 'Patch flow diagram' });
+      const doc = new DOMParser().parseFromString(pf.svg, 'image/svg+xml');
+      const svg = doc.documentElement;
+      if (svg && svg.nodeName.toLowerCase() === 'svg') {
+        svg.querySelectorAll('script, foreignObject').forEach((n) => n.remove());
+        holder.append(document.importNode(svg, true));
+      }
+      root.append(el('h2', { text: 'Diagram' }), holder, el('p', { class: 'caption', text: `Source: ${pf.svg_source}.` }));
+    }
+    if (pf.graph) {
+      const n = (pf.graph.nodes || []).length, e = (pf.graph.edges || []).length;
+      root.append(el('p', { class: 'small', text: `Graph: ${fInt(n)} nodes and ${fInt(e)} edges (${pf.graph_source}).` }));
+    }
+    for (const [name, t] of Object.entries(pf.tables || {})) {
+      const cols = Object.keys(t);
+      const n = cols.length ? t[cols[0]].length : 0;
+      const list = [];
+      for (let j = 0; j < Math.min(n, 100); j++) { const o = {}; for (const c of cols) o[c] = t[c][j]; list.push(o); }
+      root.append(el('h2', { text: `Table ${name}` }),
+        table(cols.map((c) => ({ key: c, label: c.replace(/_/g, ' '), num: typeof t[c][0] === 'number', fmt: flowCell })), list),
+        el('p', { class: 'caption', text: `${fInt(Math.min(n, 100))} of ${fInt(n)} rows.` }));
+    }
+    root.append(notes({
+      shows: 'The patch flow of the release: the trees (repositories) that carry patches into the mainline and the merges between them.',
+      read: 'Each table is one table of the patch flow stage. The subsystem page shows the rows of a subsystem.',
+      computed: computedCommon({ noRule: true, noExpert: true, noSource: true, noSel: true }).concat([`Source: ${pf.source}.`]),
+      limits: [],
     }));
   };
 
@@ -1169,7 +1591,7 @@
       el('p', { class: 'lede', text: 'The truck factor under each expert rule: the share rule at several values of τ, and the Degree of Authorship (DOA) rule.' }));
     const K = R().expert_kernel.filter((r) => r.attribution === S.attr && r.identity === S.ident);
     if (!K.length) {
-      root.append(placeholder('No expert-rule sweep for this attribution', `The sweep tables of this file (${R().meta.sources.sweep || 'none'}) have no rows for ${S.attr} and ${S.ident}. Select an attribution with a sweep, or rebuild the file after a sweep of this attribution.`));
+      root.append(placeholder('No expert-rule sweep for this attribution', `The sweep tables of this file (${R().meta.sources.sweep || 'none'}) have no rows for ${S.attr} and ${S.ident} at ${R().tag}. Select an attribution or a release with a sweep.`));
       return;
     }
     const keyOf = (r) => `${r.affiliation}|${r.expert_rule}|${r.tau}`;
@@ -1181,7 +1603,7 @@
     }
     const kt = [...pair.values()].map((o) => Object.assign(o, { ratio: o.f_tf ? o.p_tf / o.f_tf : null, log2: o.f_tf && o.p_tf ? Math.log2(o.p_tf / o.f_tf) : null }));
     const g = el('div', { class: 'grid2' });
-    root.append(el('h2', { text: 'Kernel-wide truck factor against τ' }), g);
+    root.append(el('h2', { text: `Truck factor against τ, ${KW}` }), g);
     const share = kt.filter((o) => o.rule === 'share');
     const doa = kt.filter((o) => o.rule !== 'share');
     const affs = uniq(kt.map((o) => o.affiliation));
@@ -1207,7 +1629,7 @@
         encoding: { y: { field: 'f_tf', type: 'quantitative' }, color: { field: 'affiliation', type: 'nominal', scale: affColour },
           tooltip: [{ field: 'affiliation' }, { field: 'f_tf', title: 'firm-TF (DOA)' }] } },
     ] });
-    root.append(el('h3', { text: 'The τ sweep and the DOA rule, kernel-wide' }),
+    root.append(el('h3', { text: `The τ sweep and the DOA rule, ${KW}` }),
       table([{ key: 'affiliation', label: 'affiliation' }, { key: 'expert', label: 'expert rule', fmt: (x) => expLabel(x) },
         { key: 'p_tf', label: 'person-TF', num: true, fmt: fInt }, { key: 'f_tf', label: 'firm-TF', num: true, fmt: fInt },
         { key: 'ratio', label: 'ratio', num: true, fmt: (x) => fNum(x) }, { key: 'log2', label: 'log2 ratio', num: true, fmt: (x) => fNum(x) }],
@@ -1216,27 +1638,27 @@
     if (sw) {
       const xe = S.exp.startsWith('share') ? S.exp : defaultExp();
       const xi = sw.experts.indexOf(xe), yi = sw.experts.indexOf('doa-avelino-2016');
-      root.append(el('h2', { text: `Per subsystem: ${expLabel(xe)} against the DOA rule` }),
-        el('div', { class: 'controls' }, seg('Layer', 'layer', [['person', 'persons'], ['firm', 'firms']]), minCtl()));
+      root.append(el('h2', { text: `Per included subsystem: ${expLabel(xe)} against the DOA rule` }),
+        el('div', { class: 'controls' }, seg('Layer', 'layer', [['person', 'persons'], ['firm', 'firms']]), seg('Axes', 'xs', [['linear', 'linear'], ['log', 'log']])));
       if (xi >= 0 && yi >= 0) {
-        const names = R().subsystems[subKey()].name, units = R().subsystems[subKey()].units;
+        const names = namesOf(), inc = included();
         const M = S.layer === 'person' ? sw.p_tf : sw.f_tf;
-        const log = S.layer === 'person';
+        const log = S.xs === 'log';
         const pts = [];
         let dropped = 0;
-        for (let i = 0; i < names.length; i++) {
-          if (names[i] === '(all)' || units[i] < +S.min) continue;
-          const x = M[xi][i], y = M[yi][i];
+        for (const r of rows()) {
+          if (!inc.has(r.i)) continue;
+          const x = M[xi][r.i], y = M[yi][r.i];
           if (!isNum(x) || !isNum(y)) continue;
           if (log && (x <= 0 || y <= 0)) { dropped++; continue; }
-          pts.push({ name: names[i], x, y, units: units[i] });
+          pts.push({ name: names[r.i], x, y, units: r.units });
         }
         const mx = Math.max(2, ...pts.map((p) => Math.max(p.x, p.y)));
         const c3 = chartBox('chart tall');
         root.append(c3);
         const lab = S.layer === 'person' ? 'person-TF' : 'firm-TF';
         vl(c3, { height: 380, layer: [
-          { data: { values: [{ v: 1 }, { v: mx }] }, mark: { type: 'line', strokeDash: [4, 4], color: css('--mute'), strokeWidth: 1 },
+          { data: { values: [{ v: log ? 1 : 0 }, { v: mx }] }, mark: { type: 'line', strokeDash: [4, 4], color: css('--mute'), strokeWidth: 1 },
             encoding: { x: { field: 'v', type: 'quantitative' }, y: { field: 'v', type: 'quantitative' } } },
           { data: { values: pts }, mark: { type: 'circle', opacity: 0.8, color: S.layer === 'person' ? css('--persons') : css('--firms') },
             encoding: { x: { field: 'x', type: 'quantitative', scale: log ? { type: 'log' } : { zero: true }, title: `${lab}, ${expLabel(xe)}${log ? ' (log scale)' : ''}` },
@@ -1244,18 +1666,18 @@
               size: { field: 'units', type: 'quantitative', scale: { type: 'sqrt', range: [12, 400] }, legend: null },
               tooltip: [{ field: 'name', title: 'subsystem' }, { field: 'x', title: expLabel(xe) }, { field: 'y', title: 'DOA rule' }, { field: 'units', format: ',', title: 'units' }] } },
         ] });
-        root.append(el('p', { class: 'caption' }, `${fInt(pts.length)} subsystems.` + (dropped ? ` ${fInt(dropped)} with a truck factor of 0 are not on the log axes.` : '')));
+        root.append(el('p', { class: 'caption' }, `${fInt(pts.length)} included subsystems.` + (dropped ? ` ${fInt(dropped)} with a truck factor of 0 are not on the log axes.` : '')));
       }
     }
     root.append(notes({
       shows: 'How the truck factor changes with the expert rule. The share rule makes a holder an expert of a file when it holds at least τ of the units of the file. The DOA rule uses the Degree of Authorship from the history of the file.',
       read: [
-        'In the line charts, the x axis is τ and the y axis is the kernel-wide truck factor; both axes are linear. The dashed line is the truck factor under the DOA rule, which has no τ. On the firm chart, each colour is one affiliation adapter; the affiliation of the settings is orange.',
-        'The scatter plot has one point for each subsystem: the truck factor under the share rule of the settings (x) against the truck factor under the DOA rule (y). The dashed line is x = y. Persons use log axes because their truck factors go from 1 to several hundred; firms use linear axes.',
-        'The expert rule of the settings changes the truck factors of all other sections of this file.',
+        `In the line charts, the x axis is τ and the y axis is the kernel-wide truck factor; both axes are linear. These charts are ${KW} and do not change with the selection. The dashed line is the truck factor under the DOA rule, which has no τ. On the firm chart, each colour is one affiliation adapter; the affiliation of the selection is orange.`,
+        'The scatter plot has one point for each included subsystem: the truck factor under the share rule of the selection (x) against the truck factor under the DOA rule (y). The dashed line is x = y.',
+        'The expert rule of the selection changes the truck factors of all other pages.',
       ],
       computed: computedCommon({ noExpert: true }).concat([
-        `Sweep source: ${R().meta.sources.sweep}.`,
+        `Sweep source: ${R().meta.sources.sweep || 'none'}.`,
         'DOA = 3.293 + 1.098·FA + 0.164·DL − 0.321·ln(1 + AC). FA is 1 when the holder created the file, DL counts the changes of the holder and AC counts all other changes. A holder is an author (an expert) when its DOA divided by the largest DOA of the file is above 0.75 and its DOA is at least 3.293.',
         'Share rule: when no holder reaches τ in a file, the largest holder is its expert.']),
       limits: [10, 13, 14, 9],
@@ -1265,16 +1687,27 @@
   // ---- method ----
   V.method = (root) => {
     const m = meta();
-    const used = uniq(R().combos.flatMap((c) => [c.attribution, c.identity, c.affiliation]).concat(R().rules).concat(['share', 'doa-avelino-2016']));
+    const used = uniq(R().combos.flatMap((c) => [c.attribution, c.identity, c.affiliation]).concat(rulesOf()).concat(['share', 'doa-avelino-2016']));
     root.append(el('h1', { text: 'Method' }),
-      el('p', { class: 'lede', text: 'How KOTA computes each measure, the adapters of this file and the run metadata.' }),
+      el('p', { class: 'lede', text: 'How KOTA computes each measure, how the selection works, the adapters of this file and the run metadata.' }),
       el('h2', { text: 'Units, holders and layers' }),
       para(['KOTA takes the source files that are alive at the release tag. An attribution adapter cuts each file into units (tokens or lines) and gives each unit to one commit. An identity adapter maps the author of each commit to a person. An affiliation adapter maps the e-mail address of the author to an organization.',
         'The person layer has persons as holders. The firm layer has organizations as holders. Four pseudo ids of the firm layer are not firms: independent, free-provider, pre-git-import and unknown. The firm measures leave them out. Firm coverage = units of firms / all units of the subsystem.',
         'A subsystem rule maps each file to zero, one or more subsystems. A file in two subsystems counts in both. Each rule also has the row (all), the whole kernel.']),
+      el('h2', { text: 'Subsystem rules' }),
+      el('ul', null, rulesOf().map((r) => {
+        const o = (R().overlap || {})[r];
+        return el('li', null, el('code', null, r), ': ', ADAPT(r), '.', o ? ` At ${R().tag}: ${fInt(namesOf(R(), r).length)} subsystems; ${fInt(o.multi_files)} of ${fInt(o.files)} files are in more than one subsystem${o.no_subsystem_files ? `; ${fInt(o.no_subsystem_files)} files are in none` : ''}.` : '');
+      })),
+      para(['The rule adaptive-dir-50k-2m starts at the root folder and splits a folder into its subfolders and its own files while the folder holds more than 2 M units (cregit-tokens). The parts below 50 k units of a split folder join into one subsystem “<folder>/(other)”. A folder that one MAINTAINERS section covers exactly stays one subsystem up to 8 M units. The folders come from the token units, so the subsystems are the same for every attribution.']),
+      el('h2', { text: 'The selection' }),
+      para(['The selection at the top of each page sets the release, the attribution, the affiliation, the subsystem rule, the expert rule and the included subsystems. Every page uses only the included subsystems. The page address holds the selection, so a link opens the same view.',
+        'Numbers of the selection that are sums: the units, the files and the firm units of the included subsystems, and the units of each firm. From the units of each firm the page computes the firm shares of the selection, the firm HHI, the effective number of firms (1/HHI), CR1, CR4, CR10 and the Elephant Factor of the selection. Under a rule where a file can be in more than one subsystem, a sum counts the file once for each subsystem.',
+        `Numbers that are not sums: the truck factor, the Pony Factor and the person measures need the files and the persons of each file. The page shows them from the kernel-wide row of the rule and labels them “${KW}”. They do not change with the selection.`,
+        'The firm units of each subsystem are in this file for every attribution with orgdb-4.9, and for cregit-tokens with orgdb-4.9-parent. With a line attribution and orgdb-4.9-parent, the firm numbers of the selection, the firm tables and the firm curves are not available.']),
       el('h2', { text: 'Persons and names' }),
       para(['Authorship holders are the persons who hold tokens or lines. They appear only as counts and as anonymous ranks (P1, P2, ...). Their pseudonym ids are not in this file: the build stops when one of them is in the data.',
-        'Maintainer and reviewer names and e-mails come from the public MAINTAINERS file of the source code at the release tag (M: and R: lines). The subsystem panels show them with the MAINTAINERS entry. The organization of a maintainer comes from the e-mail domain, with the organization database (orgdb-4.9 and orgdb-4.9-parent).']),
+        'Maintainer and reviewer names and e-mails come from the public MAINTAINERS file of the source code at the release tag (M: and R: lines). The subsystem page shows them with the MAINTAINERS entry. The organization of a maintainer comes from the e-mail domain, with the organization database (orgdb-4.9 and orgdb-4.9-parent).']),
       el('h2', { text: 'Truck factor' }),
       para(['First, an expert rule gives each file its experts. Then a greedy loop removes holders. Each step removes the holder that is the only expert of the most files; when no holder is the only expert of a file, the step removes the holder that is an expert of the most files that still have an expert. The loop stops when more than 50% of the files have no expert (orphan files). The truck factor (TF) is the number of holders removed.',
         'Ties: the holder with more units goes first, then the holder with the larger id. Person-TF is the TF of the person layer, firm-TF the TF of the firm layer.']),
@@ -1283,8 +1716,15 @@
       el('h2', { text: 'Ratio, log2 ratio and reversed' }),
       para('Ratio = person-TF / firm-TF. Log2 ratio = log2(person-TF / firm-TF). Both are empty when firm-TF is 0. A subsystem is reversed when firm-TF is above person-TF (ratio below 1, log2 ratio below 0).'),
       el('h2', { text: 'Concentration measures' }),
-      para(['HHI = the sum of the squared shares of all kept holders, on the 0-1 scale. Effective holders = 1 / HHI. Gini = 2 Σ(i·v_i) / (n Σ v) − (n + 1) / n, with the n kept unit counts v sorted from smallest to largest and i from 1 to n. The Lorenz curve has the points (i / n, cumulative units / total). CR1, CR4 and CR10 are the shares of the 1, 4 and 10 largest holders.',
+      para(['HHI = the sum of the squared shares of all kept holders, on the 0-1 scale. Effective holders = 1 / HHI; on the firm layer this is the effective number of firms. Gini = 2 Σ(i·v_i) / (n Σ v) − (n + 1) / n, with the n kept unit counts v sorted from smallest to largest and i from 1 to n. The Lorenz curve has the points (i / n, cumulative units / total). CR1, CR4 and CR10 are the shares of the 1, 4 and 10 largest holders.',
         'These are plain concentration measures. This file applies no thresholds to them.']),
+      el('h2', { text: 'History views' }),
+      para(['Age slices (kota.stages.ages): the surviving units of the tag, split by the author time of each unit into the last year, 1-2 years, 2-5 years, 5-10 years and more than 10 years before the commit date of the tag. Each slice has the measures of its own units. This file holds the age slices of cregit-tokens.',
+        'Activity (kota.stages.activity): git log --no-merges up to the tag; a commit counts in a subsystem when it changes one of its files. The page shows the commits per year and the active persons and firms per year.',
+        'Trailers (kota.stages.trailers): the footer lines of the commit messages (Signed-off-by, Reviewed-by, Acked-by, Tested-by, Reported-by, Suggested-by, Co-developed-by). The self-review share is the share of the Reviewed-by and Acked-by trailers, among those where reviewer and author both map to a firm and are not the same person, where the firm of the reviewer is the firm of the author.',
+        'The history views exist for the rules maintainers-section, maintainers-list and top-dir-2.']),
+      el('h2', { text: 'Releases compared' }),
+      para('The subsystem page puts the measures of each release of this file side by side: same subsystem name, rule, attribution and affiliation. A subsystem that is not in a release shows “not in this release”.'),
       el('h2', { text: 'Expert rules' }),
       para(['Share rule: a holder is an expert of a file when it holds at least τ of the units of the file. When no holder reaches τ, the largest holder is the expert. The default is τ = ' + m.default_expert.tau + '.',
         'DOA rule (doa-avelino-2016): DOA = 3.293 + 1.098·FA + 0.164·DL − 0.321·ln(1 + AC), from git log --no-merges --find-renames up to the tag. A holder is an author when DOA / (largest DOA of the file) is above 0.75 and DOA is at least 3.293. On the firm layer this is a KOTA extension.']),
@@ -1292,7 +1732,8 @@
       el('ul', null, used.map((a) => el('li', null, el('code', null, a), ': ', ADAPT(a)))),
       el('h2', { text: 'Run metadata' }),
       table([{ key: 'k', label: 'item' }, { key: 'v', label: 'value', cls: 'mono' }], [
-        { k: 'release', v: R().tag }, { k: 'commit', v: m.commit || '–' },
+        { k: 'releases in this file', v: B.releases.map((r) => r.tag).join(', ') },
+        { k: 'release shown', v: R().tag }, { k: 'commit', v: m.commit || '–' },
         { k: 'data source', v: m.sources.label },
         { k: 'tie rule of the truck factor', v: (m.tie_break || []).join(', ') + ' (more units first, then holder id)' },
         { k: 'default expert rule', v: `${m.default_expert.rule}, τ = ${m.default_expert.tau}` },
@@ -1301,10 +1742,11 @@
         { k: 'KOTA commit of the run', v: m.kota_commit || 'not recorded in these tables' },
         { k: 'published', v: m.published || 'not published yet (no run.parquet)' },
         { k: 'curve size floor (units)', v: fInt(R().curve_floor) },
+        { k: 'person curves', v: R().lite ? 'cregit-tokens only (a release to compare with)' : 'every attribution' },
         { k: 'file built', v: `${B.built}, KOTA ${B.builder.kota_version}, commit ${B.builder.kota_commit || '–'}` },
       ]),
       el('h3', { text: 'Source tables' }),
-      el('ul', { class: 'small mono' }, [...m.sources.metrics, ...m.sources.holders, ...m.sources.files, m.sources.sweep, ...m.sources.tree, ...(m.sources.orgs || []), m.sources.sections].filter(Boolean).map((p) => el('li', null, p))));
+      el('ul', { class: 'small mono' }, [...m.sources.metrics, ...m.sources.holders, ...m.sources.files, m.sources.sweep, ...(m.sources.tree || []), ...(m.sources.orgs || []), m.sources.sections, ...(m.sources.history || []), m.sources.patchflow].filter(Boolean).map((p) => el('li', null, p))));
     if (m.adapters) {
       root.append(el('h3', { text: 'Adapter versions (run.parquet)' }),
         table([{ key: 'kind', label: 'kind' }, { key: 'name', label: 'name' }, { key: 'version', label: 'version', cls: 'mono' },
@@ -1332,6 +1774,13 @@
       root.append(el('h2', { text: g || 'Limits' }),
         el('ol', { class: 'limits', start: list[0].n }, list.map((x) => el('li', { id: `lim-${x.n}`, value: x.n, class: S.lim === String(x.n) ? 'hl' : null }, el('strong', null, x.title), ' ', x.text))));
     }
+    root.append(el('h2', { text: 'Limits of this explorer' }),
+      el('ul', null,
+        el('li', null, `The selection recomputes sums only. The truck factor, the Pony Factor and the person measures of a selection need file-level data that this file does not hold; the pages show them ${KW}.`),
+        el('li', null, 'Under maintainers-section and maintainers-list, one file can be in more than one subsystem, so a sum over subsystems counts such a file more than once.'),
+        el('li', null, 'The age slices in this file are for cregit-tokens only. The history views exist for maintainers-section, maintainers-list and top-dir-2 only.'),
+        el('li', null, 'With a line attribution and orgdb-4.9-parent, this file has no firm units per subsystem (page size).'),
+        el('li', null, 'The releases to compare with hold person curves for cregit-tokens only.')));
   };
 
   const GLOSSARY = [
@@ -1341,8 +1790,12 @@
     ['Pseudo holder', 'A holder of the firm layer that is not a firm: independent (a developer with no firm), free-provider (an address of a free mail provider), pre-git-import (the first git commit of 2005) and unknown. The firm measures leave them out.'],
     ['Coverage', 'On the firm layer: the units that firms hold divided by all units of the subsystem. On the person layer, coverage is always 1.'],
     ['Subsystem', 'A set of files given by a subsystem rule. A file can be in more than one subsystem.'],
+    ['Selection', 'The release, attribution, affiliation, subsystem rule, expert rule and the included subsystems at the top of each page. Every page uses only the included subsystems.'],
+    ['Included subsystem', 'A subsystem that is in the selection. Use the check boxes, “Include all” or “Exclude all” to change the set.'],
+    ['Kernel-wide (all files)', 'A number of the (all) row of the rule: all files of the release. It does not change with the selection.'],
     ['Community', 'A mailing list (L:) of the MAINTAINERS file, with the files of the sections that name it (rule maintainers-list).'],
     ['Section', 'A section of the MAINTAINERS file, with its F: and N: patterns (rule maintainers-section).'],
+    ['adaptive-dir', 'A folder rule: folders are split until each part holds at most 2 M units; parts below 50 k units of a split folder form “<folder>/(other)”.'],
     ['Expert', 'A holder that an expert rule assigns to a file. The truck factor removes experts.'],
     ['τ (tau)', 'The share threshold of the share rule. A holder is an expert of a file when it holds at least τ of the units of the file. The default is 0.05.'],
     ['DOA', 'Degree of Authorship (Avelino et al., ICPC 2016): 3.293 + 1.098·FA + 0.164·DL − 0.321·ln(1 + AC). The DOA rule has no τ.'],
@@ -1357,11 +1810,15 @@
     ['Major owners', 'The largest holders whose units together are strictly more than 50%. Minor owners are all other holders.'],
     ['PF class', 'The class of a folder by its Pony Factor (Pilone et al., ICSME 2026): Hoarded (PF 1), Transitioning (PF 2), Team (PF 3 to 5), Community (PF more than 5).'],
     ['HHI', 'The sum of the squared shares of all holders, on the 0-1 scale. 1 means that one holder has all units.'],
-    ['Effective holders', '1 / HHI: the number of equal holders that give the same HHI.'],
+    ['Effective holders', '1 / HHI: the number of equal holders that give the same HHI. On the firm layer: the effective number of firms (1/HHI).'],
     ['Gini', 'The Gini coefficient of the units of the holders, from 0 to 1. Gini 0: all holders have equal units. Gini near 1: few holders have almost all units.'],
     ['Lorenz curve', 'The holders in order of units, smallest first. The x axis is the share of holders, and the y axis is the share of units that they hold. The line y = x means equal units.'],
     ['Top-k curve', 'The share of the units that the k largest holders hold together, for k from 1 to the number of holders.'],
     ['CR1, CR4, CR10', 'Concentration ratios: the share of the 1, 4 or 10 largest holders.'],
+    ['Age slice', 'The surviving units whose author time falls in one period before the tag (for example 1-2 years before the tag).'],
+    ['Trailer', 'A footer line of a commit message, for example “Reviewed-by: name <address>”.'],
+    ['Self-review share', 'Of the Reviewed-by or Acked-by trailers where the reviewer and the author both map to a firm and are not the same person: the share where it is the same firm.'],
+    ['Patch flow', 'The trees (git repositories and branches) that carry patches into the mainline, and the merges between them.'],
     ['Attribution adapter', 'The adapter that cuts files into units and gives each unit to a commit (cregit-tokens, git-blame-lines-c100, git-blame-lines-plain).'],
     ['Identity adapter', 'The adapter that maps commit authors to persons (for example cregit-unify).'],
     ['Affiliation adapter', 'The adapter that maps e-mail addresses to organizations (for example orgdb-4.9).'],
@@ -1382,21 +1839,8 @@
       ul.append(el('li', null, el('a', { href: linkTo({ view: v.id, lim: '' }), target: '_self', 'aria-current': S.view === v.id ? 'page' : null }, v.title)));
     }
   }
-  function renderSettings() {
-    const box = document.getElementById('settings');
-    box.replaceChildren();
-    const v = VIEWS.find((x) => x.id === S.view);
-    if (!v.settings) return;
-    const combos = R().combos;
-    box.append(...[
-      B.releases.length > 1 ? selectCtl('Release', 'rel', B.releases.map((r) => [r.tag, r.tag])) : null,
-      selectCtl('Attribution', 'attr', uniq(combos.map((c) => c.attribution)).map((a) => [a, attrLabel(a)])),
-      selectCtl('Identity', 'ident', uniq(combos.filter((c) => c.attribution === S.attr).map((c) => c.identity)).map((a) => [a, a])),
-      selectCtl('Affiliation', 'aff', uniq(combos.filter((c) => c.attribution === S.attr && c.identity === S.ident).map((c) => c.affiliation)).map((a) => [a, a])),
-      selectCtl('Subsystem rule', 'rule', R().rules.filter((r) => R().subsystems[subKey(r)]).map((r) => [r, ruleLabel(r)]), { disabled: v.noRule, title: v.noRule ? 'This section does not use the subsystem rule.' : null }),
-      selectCtl('Expert rule', 'exp', expOptions().map((e) => [e, expLabel(e)]), { disabled: v.noRule || S.view === 'curves' || S.view === 'measures', title: 'The expert rule changes the truck factors only.' })].filter(Boolean));
-  }
   function render() {
+    renderToken++;
     clearCharts();
     renderNav();
     renderSettings();
@@ -1417,23 +1861,19 @@
   let lastView = null;
 
   async function load() {
-    const b64 = document.getElementById('kota-bundle').textContent.trim();
-    const bin = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
-    const stream = new Blob([bin]).stream().pipeThrough(new DecompressionStream('gzip'));
-    const text = await new Response(stream).text();
-    const data = JSON.parse(text);
+    const data = await decodeB64(document.getElementById('kota-bundle').textContent);
     if (data.schema !== SCHEMA) throw new Error(`bundle schema ${data.schema}, app schema ${SCHEMA}`);
     return data;
   }
 
   load().then((data) => {
     B = data;
-    window.KOTA = { bundle: B, state: S };
+    window.KOTA = { bundle: B, state: S, history: historyOf, included, selectionAgg };
     readHash();
     history.replaceState(null, '', '#' + makeHash());
     render();
     addEventListener('hashchange', () => { readHash(); render(); });
-    addEventListener('resize', debounce(() => { if (S.view === 'heat-tree') render(); }, 250));
+    addEventListener('resize', debounce(() => { if (S.view === 'heat-tree' || S.view === 'subsystem') render(); }, 250));
     const mq = matchMedia('(prefers-color-scheme: dark)');
     if (mq.addEventListener) mq.addEventListener('change', () => render());
     document.documentElement.dataset.ready = '1';

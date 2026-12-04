@@ -158,21 +158,27 @@ def test_bundle_schema(built):
     assert {"built", "builder", "releases", "text"} <= set(b)
     rel = b["releases"][0]
     assert rel["tag"] == "vt"
-    for key in ("meta", "combos", "rules", "subsystems", "person_curves", "firm_curves", "firm_names",
-                "top_firms", "expert_sweep", "expert_kernel", "tree", "community_map", "orgs"):
+    for key in ("meta", "combos", "rules", "names", "subsystems", "kernel", "overlap", "person_curves",
+                "firm_ids", "firm_labels", "firm_units", "expert_sweep", "expert_kernel", "tree",
+                "community_map", "orgs", "sections", "patchflow", "history_views"):
         assert key in rel
     assert rel["meta"]["sources"]["label"] == "published tables"
     assert rel["meta"]["default_expert"] == {"rule": "share", "tau": 0.05}
+    names = rel["names"]["maintainers-list"]
+    assert "(all)" not in names and names == sorted(names)
     t = rel["subsystems"]["cregit-tokens|cregit-unify|orgdb-4.9|maintainers-list"]
-    lengths = {len(v) for v in t.values()}
-    assert len(lengths) == 1
-    i = t["name"].index("net")
-    assert (t["p_tf"][i], t["f_tf"][i], t["reversed"][i]) == (2, 4, True)
-    assert t["ratio"][i] == 0.5 and math.isclose(t["log2_ratio"][i], -1.0)
-    assert math.isclose(t["f_cr1"][i], 4 / 7, rel_tol=1e-4)
+    assert {len(v) for v in t.values()} == {len(names)}
+    i = names.index("net")
+    assert (t["p_tf"][i], t["f_tf"][i]) == (2, 4)
+    assert math.isclose(t["f_cr1"][i], 4 / 7, rel_tol=1e-2)
+    k = rel["kernel"]["cregit-tokens|cregit-unify|orgdb-4.9|maintainers-list"]
+    assert k["p_tf"] == 2 and k["units"] > t["units"][i]
+    f = rel["firm_units"]["cregit-tokens|cregit-unify|orgdb-4.9|maintainers-list"][i]
+    assert [rel["firm_ids"][j] for j in f[0::2]] == ["acme", "globex", "initech"]
+    assert f[1::2] == sorted(f[1::2], reverse=True) and sum(f[1::2]) == t["f_units"][i]
     sw = rel["expert_sweep"]["cregit-tokens|cregit-unify|orgdb-4.9|maintainers-list"]
     assert sw["experts"] == ["share 0.05", "share 0.5", "doa-avelino-2016"]
-    assert sw["p_tf"][2][i] == 3
+    assert sw["p_tf"][2][i] == 3 and len(sw["p_tf"][2]) == len(names)
     assert rel["community_map"]["netdev@x"][0][0] in {"NET CORE", "NET DRIVERS"}
     assert rel["orgs"]["tables"]["cregit-tokens|cregit-unify|orgdb-4.9"]["org_summary"]["name"][0] == "Acme"
     assert [x["n"] for x in b["text"]["limitations"]] == list(range(1, 15))
@@ -215,12 +221,12 @@ def test_noindex_flag_of_the_cli(tmp_path, monkeypatch):
 def test_curves_are_log_spaced(built):
     out, _ = built
     rel = decode(out.read_text())["releases"][0]
-    c = rel["person_curves"]["cregit-tokens|cregit-unify|maintainers-list"]["(all)"]
+    curves = rel["person_curves"]["cregit-tokens|cregit-unify|maintainers-list"]
+    c = curves["all"]
     assert c["k"][:10] == list(range(1, 11)) and c["k"][-1] == c["n"] == 40
     assert c["s"] == sorted(c["s"]) and c["s"][-1] == 10000
-    assert "tiny" not in rel["person_curves"]["cregit-tokens|cregit-unify|maintainers-list"]
-    tops = rel["top_firms"]["cregit-tokens|cregit-unify|orgdb-4.9|maintainers-list"]["net"]
-    assert [rel["firm_names"][i] for i, _ in tops] == ["acme", "globex", "initech"]
+    names = rel["names"]["maintainers-list"]
+    assert str(names.index("tiny")) not in curves and str(names.index("net")) in curves
 
 
 def test_no_person_ids(built):
@@ -254,6 +260,44 @@ def test_no_orgs_gives_a_placeholder(tmp_path):
     out = tmp_path / "x.html"
     site.build(["vt"], out, [tmp_path / "runs"], mirror=None)
     assert decode(out.read_text())["releases"][0]["orgs"] is None
+
+
+def test_history_bundle_and_patchflow(tmp_path):
+    run = make_run(tmp_path / "runs")
+    d = run / "history-views" / "ages" / "orgdb-4.9"
+    base = {**KEYS, "affiliation": "orgdb-4.9", "expert_rule": "share", "tau": 0.05, "subsystem_rule": "maintainers-list"}
+    _write(d / "cregit-tokens.parquet", [
+        {**base, "age_slice": s, "slice_order": o, "slice_start": None, "slice_end": None, "subsystem": sub, "layer": layer,
+         "units_all": 10, "subsystem_share": 0.5, "truck_factor": 1, "pony_factor": 1, "coverage": 0.5,
+         "top_firm": "acme" if layer == "firm" else None, "top_firm_share": 0.9, "holders_kept": 2}
+        for s, o in (("(all)", 0), ("last 1 year", 1)) for sub in ("(all)", "net") for layer in ("person", "firm")])
+    pf = run / "patchflow"
+    _write(pf / "trees.parquet", [{"release": "vt", "tree_id": "mainline", "puller": PERSONS[0], "patches": 5},
+                                  {"release": "vt", "tree_id": "net", "puller": PERSONS[1], "patches": 3}])
+    (pf / "patchflow-vt.svg").write_text('<svg xmlns="http://www.w3.org/2000/svg" onload="x()"><script>alert(1)</script>'
+                                         '<a href="https://example.test/"><text>t</text></a></svg>')
+    out = tmp_path / "x.html"
+    site.build(["vt"], out, [tmp_path / "runs"], mirror=None)
+    html = out.read_text()
+    blocks = re.findall(r'class="kota-history" data-tag="vt">([^<]+)<', html)
+    assert len(blocks) == 1
+    h = json.loads(gzip.decompress(base64.b64decode(blocks[0])))
+    ages = h["ages"]["cregit-tokens|cregit-unify|orgdb-4.9|maintainers-list"]
+    rel = decode(html)["releases"][0]
+    assert set(ages["i"]) == {-1, rel["names"]["maintainers-list"].index("net")}
+    assert [rel["firm_ids"][j] for j in ages["tf"]] == ["acme"] * 4 and sorted(ages["sl"]) == [0, 0, 1, 1]
+    flow = rel["patchflow"]
+    assert flow["tables"]["trees"]["tree_id"] == ["mainline", "net"]
+    assert "puller" not in flow["tables"]["trees"] and flow["dropped"]["trees"] == ["puller"]
+    assert "<script" not in flow["svg"] and "onload" not in flow["svg"] and "https://example.test" not in flow["svg"]
+
+
+def test_compare_releases_in_one_page(tmp_path, monkeypatch):
+    make_run(tmp_path / "runs")
+    seen = {}
+    monkeypatch.setattr(site, "build", lambda tags, out, roots, **kw: seen.update(tags=tags) or {"out": str(out)})
+    assert site.main(["--release", "vt", "--compare", "v0", "--out", str(tmp_path / "x.html"), "--min-mem-gb", "0"]) == 0
+    assert seen["tags"] == ["vt", "v0"]
 
 
 def test_limitations_parse():

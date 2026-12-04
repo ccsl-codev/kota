@@ -1,26 +1,31 @@
 """Build the KOTA explorer: one HTML file with the app, the chart library and the data.
 
 The builder reads the KOTA tables of one or more runs, keeps aggregated values only, writes
-them as one JSON bundle, compresses it with gzip and embeds it in base64 in the page. The page
-decompresses the bundle with ``DecompressionStream`` and needs no network.
+them as JSON bundles, compresses them with gzip and embeds them in base64 in the page. The page
+decompresses a bundle with ``DecompressionStream`` and needs no network. The main bundle holds
+the measures of every release; the history views (age slices, activity, trailers) of each
+release are in a second bundle that the page decompresses when a view needs it.
 
 Authorship holders never appear by id: the bundle holds person counts and anonymous ranks (P1,
-P2, ...). The build fails when a person holder id of the source tables is in the bundle or the
+P2, ...). The build fails when a person holder id of the source tables is in a bundle or the
 page. The MAINTAINERS sections (``tables/sections.parquet``) are in the bundle with the names
 and e-mails of their maintainers and reviewers: these come from the public MAINTAINERS file of
 the source code. The check looks for the person holder ids only, so these names pass it.
 
 Sources, per run directory, in this order (the first that exists wins):
 
-1. ``tables/{metrics,holders,files}.parquet`` (the published tables of ``kota run``);
+1. ``tables/{metrics,holders,files}.parquet`` (the published tables of ``kota run``), plus
+   ``tables/extra/`` (more subsystem rules, ``python -m kota.stages.extra_rule``);
 2. ``measure/<attribution>/<identity>/<affiliation>/`` (the measure step of ``kota run``);
 3. ``sweep/measure/<attribution>/<identity>/<affiliation>/`` (the expert-rule sweep);
 4. ``<identity>+<affiliation>/`` (older single runs).
 
 The expert-rule sweep comes from ``sweep/metrics.parquet``, the heat tree from
-``tables/tree-*.parquet`` and the organization tables from ``orgs/<affiliation>/``.
+``tables/tree-*.parquet``, the organization tables from ``orgs/<affiliation>/``, the history
+views from ``history-views/{ages,activity,trailers}/<affiliation>/`` and the patch flow from
+``patchflow/`` (when they exist).
 
-    python -m kota.site.build --release v7.3 --out ~/Projects/kota-work/site/kota-explorer-v7.3.html
+    python -m kota.site.build --release v7.3 --compare v7.2 --out ~/Projects/kota-work/site/kota-explorer-v7.3.html
 """
 
 from __future__ import annotations
@@ -54,20 +59,29 @@ KOTA_REPO = HERE.parents[1]
 VENDOR = HERE / "vendor"
 VENDOR_FILES = ("vega-5.30.0.min.js", "vega-lite-5.21.0.min.js", "vega-embed-6.26.0.min.js")
 VENDOR_LICENSES = ("LICENSE-vega.txt", "LICENSE-vega-lite.txt", "LICENSE-vega-embed.txt")
-SCHEMA = 1
+SCHEMA = 2
 KEYS = ("attribution", "identity", "affiliation")
 CURVE_FLOOR = 20_000
-CURVE_BINS = 200
+CURVE_BINS = 50
 CURVE_EXACT = 10
-TOP_FIRMS = 10
-ORG_SUBSYSTEMS = 40
-ORG_RECENT = 15
+ORG_SUBSYSTEMS = 25
+ORG_RECENT = 10
 MAX_BYTES = 15 * 1024 * 1024
 MIN_MEM_GB = 4.0
 PERSON_ID = re.compile(r"[0-9a-f]{16}")
 ROBOTS = '<meta name="robots" content="noindex, nofollow">\n'
-ORG_TABLES = ("org_summary", "org_subsystems", "org_activity", "org_recent")
+ORG_TABLES = ("org_summary", "org_activity", "org_recent")
 UNSAFE_COLUMNS = ("holder", "email", "author", "name_raw", "person_id")
+KERNEL = "(all)"
+SUB_COLS = ["files", "units", "p_holders", "f_holders", "f_units", "coverage", "p_tf", "f_tf", "pony",
+            "f_ef", "p_hhi", "f_hhi", "p_gini", "f_gini", "p_eff", "f_eff", "p_major", "f_major",
+            "p_cr1", "p_cr4", "p_cr10", "f_cr1", "f_cr4", "f_cr10"]
+PSEUDO_COLS = ["x_" + n.replace("-", "_") for n in sorted(NON_FIRMS)]
+HISTORY_RULES = ("maintainers-section", "maintainers-list", "top-dir-2")
+FULL_ATTRIBUTION = "cregit-tokens"
+SELF_REVIEW = ("Reviewed-by", "Acked-by")
+MAX_SVG = 2 * 1024 * 1024
+PATCHFLOW_ROWS = 20_000
 
 
 class BuildError(RuntimeError):
@@ -109,6 +123,10 @@ def measure_sources(run: Path) -> dict:
         out = {"source": "published tables", "metrics": [tables / "metrics.parquet"],
                "holders": [tables / "holders.parquet"] if (tables / "holders.parquet").is_file() else [],
                "files": [tables / "files.parquet"] if (tables / "files.parquet").is_file() else []}
+        extra = tables / "extra"
+        for t in ("metrics", "holders", "files"):
+            if (extra / f"{t}.parquet").is_file():
+                out[t].append(extra / f"{t}.parquet")
         return out
     for label, pattern in (("measure step", "measure/*/*/*/metrics.parquet"),
                            ("expert-rule sweep", "sweep/measure/*/*/*/metrics.parquet"),
@@ -144,11 +162,11 @@ def _rows(con, sql: str, params: list | None = None) -> list[dict]:
     return [dict(zip(names, r)) for r in cur.fetchall()]
 
 
-def _num(v):
+def _num(v, digits: int = 4):
     if isinstance(v, float):
         if math.isnan(v) or math.isinf(v):
             return None
-        return float(f"{v:.6g}")
+        return float(f"{v:.{digits}g}")
     return v
 
 
@@ -189,7 +207,28 @@ def person_ids(con) -> set[str]:
         "SELECT DISTINCT holder FROM h WHERE layer = 'person'").fetchall() if r[0]}
 
 
-def subsystem_tables(con) -> dict:
+def _has(con, view: str) -> bool:
+    try:
+        con.execute(f"SELECT 1 FROM {view} LIMIT 1")
+        return True
+    except duckdb.Error:
+        return False
+
+
+# ---------- subsystems ----------
+
+def subsystem_names(con) -> dict[str, list[str]]:
+    """The subsystem names of each rule (all combinations), sorted; ``(all)`` is left out."""
+    out: dict[str, list[str]] = {}
+    for rule, name in con.execute(f"SELECT DISTINCT subsystem_rule, subsystem FROM mdef "
+                                  f"WHERE subsystem <> {_lit(KERNEL)} ORDER BY 1, 2").fetchall():
+        out.setdefault(rule, []).append(name)
+    return out
+
+
+def subsystem_tables(con, names: dict[str, list[str]]) -> tuple[dict, dict]:
+    """Per combination and rule: the columns of ``SUB_COLS`` aligned to ``names[rule]`` and the
+    kernel-wide ``(all)`` row."""
     keys = ", ".join(f"p.{k}" for k in KEYS)
     join = " AND ".join(f"p.{k} = f.{k}" for k in (*KEYS, "subsystem_rule", "subsystem"))
     rows = _rows(con, f"""
@@ -200,9 +239,9 @@ def subsystem_tables(con) -> dict:
                p.gini AS p_gini, f.gini AS f_gini, p.effective_holders AS p_eff,
                f.effective_holders AS f_eff, p.major_owners AS p_major, f.major_owners AS f_major
         FROM (SELECT * FROM mdef WHERE layer = 'person') p
-        JOIN (SELECT * FROM mdef WHERE layer = 'firm') f ON {join}
-        ORDER BY ALL""")
+        JOIN (SELECT * FROM mdef WHERE layer = 'firm') f ON {join}""")
     cr = {}
+    pseudo = {}
     if _has(con, "h"):
         for r in _rows(con, f"""
             WITH r AS (
@@ -217,57 +256,100 @@ def subsystem_tables(con) -> dict:
             FROM r GROUP BY ALL"""):
             cr[(r["attribution"], r["identity"], r["affiliation"], r["subsystem_rule"],
                 r["subsystem"], r["layer"])] = r
-        pseudo = {}
         for r in _rows(con, f"""
             SELECT {', '.join(KEYS)}, subsystem_rule, subsystem, holder, share FROM h
             WHERE layer = 'firm' AND holder IN ({', '.join(_lit(x) for x in sorted(NON_FIRMS))})"""):
             pseudo.setdefault((r["attribution"], r["identity"], r["affiliation"], r["subsystem_rule"],
                                r["subsystem"]), {})[r["holder"]] = r["share"]
+    index = {rule: {n: i for i, n in enumerate(ns)} for rule, ns in names.items()}
+    cols = SUB_COLS + PSEUDO_COLS
     out: dict[str, dict] = {}
+    kernel: dict[str, dict] = {}
     for r in rows:
         k = (r["attribution"], r["identity"], r["affiliation"], r["rule"], r["name"])
-        pr, fr = cr.get((*k, "person"), {}), cr.get((*k, "firm"), {})
-        for layer, src in (("p", pr), ("f", fr)):
+        for layer, src in (("p", cr.get((*k, "person"), {})), ("f", cr.get((*k, "firm"), {}))):
             for c in ("cr1", "cr4", "cr10"):
                 r[f"{layer}_{c}"] = src.get(c)
-        ps = pseudo.get(k, {}) if cr else {}
+        ps = pseudo.get(k, {})
         for name in sorted(NON_FIRMS):
             r["x_" + name.replace("-", "_")] = ps.get(name, 0.0) if cr else None
-        p_tf, f_tf = r["p_tf"], r["f_tf"]
-        r["ratio"] = p_tf / f_tf if f_tf else None
-        r["log2_ratio"] = math.log2(p_tf / f_tf) if f_tf and p_tf else None
-        r["reversed"] = bool(f_tf and p_tf is not None and p_tf < f_tf)
-        out.setdefault(_key(r["attribution"], r["identity"], r["affiliation"], r["rule"]), []).append(r)
-    cols = ["name", "files", "units", "p_holders", "f_holders", "f_units", "coverage", "p_tf", "f_tf",
-            "ratio", "log2_ratio", "reversed", "pony", "f_ef", "p_hhi", "f_hhi", "p_gini", "f_gini",
-            "p_eff", "f_eff", "p_major", "f_major", "p_cr1", "p_cr4", "p_cr10", "f_cr1", "f_cr4",
-            "f_cr10"] + ["x_" + n.replace("-", "_") for n in sorted(NON_FIRMS)]
-    return {k: columnar(v, cols) for k, v in out.items()}
+        key = _key(r["attribution"], r["identity"], r["affiliation"], r["rule"])
+        if r["name"] == KERNEL:
+            kernel[key] = {c: _num(r.get(c), 6) for c in cols}
+            continue
+        n = len(names[r["rule"]])
+        t = out.setdefault(key, {c: [None] * n for c in cols})
+        i = index[r["rule"]][r["name"]]
+        for c in cols:
+            t[c][i] = _num(r.get(c), 3)
+    return out, kernel
 
 
-def _has(con, view: str) -> bool:
-    try:
-        con.execute(f"SELECT 1 FROM {view} LIMIT 1")
-        return True
-    except duckdb.Error:
-        return False
+def firm_units(con, names: dict[str, list[str]]) -> tuple[list[str], dict]:
+    """Per combination and rule, aligned to ``names[rule]``: ``[firm, units, firm, units, ...]``
+    for every firm with units (largest first), firms as indices into the returned id list.
+    Pseudo holders are left out; their shares are the ``x_*`` columns of the subsystem table.
+    The ``-parent`` affiliations have this table for ``FULL_ATTRIBUTION`` only (page size). The
+    firm top-k and Lorenz curves come from this table in the page."""
+    if not _has(con, "h"):
+        return [], {}
+    rows = con.execute(f"""
+        SELECT {', '.join(KEYS)}, subsystem_rule, subsystem, holder, units FROM h
+        WHERE layer = 'firm' AND share_firm IS NOT NULL AND units > 0
+              AND subsystem <> {_lit(KERNEL)}
+              AND (affiliation NOT LIKE '%-parent' OR attribution = {_lit(FULL_ATTRIBUTION)})
+        ORDER BY {', '.join(KEYS)}, subsystem_rule, subsystem, units DESC, holder""").fetchall()
+    index = {rule: {n: i for i, n in enumerate(ns)} for rule, ns in names.items()}
+    ids: dict[str, int] = {}
+    out: dict[str, list] = {}
+    for a, i, f, rule, sub, holder, units in rows:
+        if sub not in index.get(rule, {}):
+            continue
+        key = _key(a, i, f, rule)
+        lst = out.get(key)
+        if lst is None:
+            lst = out[key] = [[] for _ in names[rule]]
+        lst[index[rule][sub]].extend([ids.setdefault(holder, len(ids)), int(units)])
+    return list(ids), out
 
 
-def curves(con, floor: int) -> tuple[dict, dict]:
-    """Top-k points (log-spaced k) per subsystem with units >= floor, persons and firms."""
+def overlap(con, sources: dict) -> dict:
+    """Per rule: files with units, files in more than one subsystem and their share of the units
+    (first attribution and affiliation of the files tables)."""
+    if not sources["files"]:
+        return {}
+    rows = con.execute(f"""
+        WITH f AS (SELECT * FROM read_parquet({_paths(sources['files'])}, union_by_name = true)),
+        one AS (SELECT min(attribution) AS a FROM f),
+        pick AS (SELECT f.* FROM f, one WHERE f.attribution = one.a
+                 AND f.affiliation = (SELECT min(affiliation) FROM f WHERE attribution = one.a))
+        SELECT subsystem_rule, attribution, count(*) FILTER (len(subsystems) > 0),
+               count(*) FILTER (len(subsystems) > 1),
+               sum(units) FILTER (len(subsystems) > 1) / nullif(sum(units) FILTER (len(subsystems) > 0), 0),
+               count(*) FILTER (len(subsystems) = 0)
+        FROM pick GROUP BY ALL""").fetchall()
+    return {rule: {"attribution": a, "files": int(n or 0), "multi_files": int(m or 0),
+                   "multi_units_share": _num(s or 0.0), "no_subsystem_files": int(z or 0)}
+            for rule, a, n, m, s, z in rows}
+
+
+def curves(con, floor: int, names: dict[str, list[str]], lite: bool = False) -> tuple[dict, dict]:
+    """Top-k points (log-spaced k) per subsystem with units >= floor, persons only (the firm
+    curves come from ``firm_units`` in the page), keyed by the index into ``names[rule]``
+    (``all`` for the kernel). ``lite``: ``FULL_ATTRIBUTION`` only."""
     if not _has(con, "h"):
         return {}, {}
     part = f"{', '.join(KEYS)}, subsystem_rule, subsystem, layer"
     rows = con.execute(f"""
         WITH big AS (
           SELECT DISTINCT {', '.join(KEYS)}, subsystem_rule, subsystem FROM mdef
-          WHERE layer = 'person' AND (units_all >= {int(floor)} OR subsystem = '(all)')),
+          WHERE layer = 'person' AND (units_all >= {int(floor)} OR subsystem = {_lit(KERNEL)})),
         firstaff AS (SELECT identity, min(affiliation) AS affiliation FROM mdef GROUP BY identity),
         hh AS (
           SELECT h.* FROM h JOIN big USING ({', '.join(KEYS)}, subsystem_rule, subsystem)
           JOIN firstaff fa ON fa.identity = h.identity
-          WHERE h.units > 0 AND (h.layer = 'firm' AND h.share_firm IS NOT NULL
-                OR h.layer = 'person' AND h.affiliation = fa.affiliation)),
+          WHERE h.units > 0 AND h.layer = 'person' AND h.affiliation = fa.affiliation
+                AND (h.attribution = {_lit(FULL_ATTRIBUTION)} OR NOT {bool(lite)})),
         r AS (
           SELECT {part},
                  row_number() OVER (PARTITION BY {part} ORDER BY units DESC, holder) AS rk,
@@ -280,38 +362,22 @@ def curves(con, floor: int) -> tuple[dict, dict]:
         WHERE CASE WHEN rk <= {CURVE_EXACT} OR rk = n THEN TRUE
                    ELSE floor(ln(rk) / ln(n) * {CURVE_BINS}) <> floor(ln(rk - 1) / ln(n) * {CURVE_BINS}) END
         ORDER BY {part}, rk""").fetchall()
+    index = {rule: {n: str(i) for i, n in enumerate(ns)} for rule, ns in names.items()}
     persons: dict[str, dict] = {}
     firms: dict[str, dict] = {}
     for a, i, f, rule, sub, layer, rk, n, s in rows:
+        sk = "all" if sub == KERNEL else index.get(rule, {}).get(sub)
+        if sk is None:
+            continue
         key = _key(a, i, rule) if layer == "person" else _key(a, i, f, rule)
         store = persons if layer == "person" else firms
-        c = store.setdefault(key, {})
-        cur = c.setdefault(sub, {"n": n, "k": [], "s": []})
+        cur = store.setdefault(key, {}).setdefault(sk, {"n": n, "k": [], "s": []})
         cur["k"].append(rk)
         cur["s"].append(round(s * 10000))
     return persons, firms
 
 
-def top_firms(con) -> tuple[list[str], dict]:
-    if not _has(con, "h"):
-        return [], {}
-    rows = con.execute(f"""
-        WITH r AS (
-          SELECT {', '.join(KEYS)}, subsystem_rule, subsystem, holder, share_firm,
-                 row_number() OVER (PARTITION BY {', '.join(KEYS)}, subsystem_rule, subsystem
-                                    ORDER BY units DESC, holder) AS rk
-          FROM h WHERE layer = 'firm' AND share_firm IS NOT NULL AND units > 0)
-        SELECT * FROM r WHERE rk <= {TOP_FIRMS}
-        ORDER BY {', '.join(KEYS)}, subsystem_rule, subsystem, rk""").fetchall()
-    names: dict[str, int] = {}
-    out: dict[str, dict] = {}
-    for a, i, f, rule, sub, holder, share, rk in rows:
-        idx = names.setdefault(holder, len(names))
-        out.setdefault(_key(a, i, f, rule), {}).setdefault(sub, []).append([idx, round(share * 10000)])
-    return list(names), out
-
-
-def expert_sweep(con, subs: dict) -> tuple[dict, list[dict]]:
+def expert_sweep(con, names: dict[str, list[str]]) -> tuple[dict, list[dict]]:
     if not _has(con, "sw"):
         return {}, []
     cols = _columns(con, "sw")
@@ -321,25 +387,28 @@ def expert_sweep(con, subs: dict) -> tuple[dict, list[dict]]:
         SELECT {', '.join(KEYS)}, subsystem_rule, subsystem, layer, expert_rule, tau, truck_factor
         FROM sw ORDER BY ALL""").fetchall()
     by: dict[str, dict] = {}
+    rule_of: dict[str, str] = {}
     for a, i, f, rule, sub, layer, er, tau, tf in rows:
         label = f"{er} {tau:g}" if tau is not None else er
-        d = by.setdefault(_key(a, i, f, rule), {})
+        key = _key(a, i, f, rule)
+        rule_of[key] = rule
+        d = by.setdefault(key, {})
         d.setdefault((er, tau if tau is not None else 9.0, label), {}).setdefault(layer, {})[sub] = tf
     out = {}
     for key, experts in by.items():
-        names = subs.get(key, {}).get("name", [])
+        ns = names.get(rule_of[key], [])
         order = sorted(experts, key=lambda e: (e[0] != SHARE_RULE, e[1]))
         out[key] = {"experts": [e[2] for e in order],
                     "rule": [e[0] for e in order],
                     "tau": [None if e[0] != SHARE_RULE else e[1] for e in order],
-                    "p_tf": [[experts[e].get("person", {}).get(n) for n in names] for e in order],
-                    "f_tf": [[experts[e].get("firm", {}).get(n) for n in names] for e in order]}
+                    "p_tf": [[experts[e].get("person", {}).get(n) for n in ns] for e in order],
+                    "f_tf": [[experts[e].get("firm", {}).get(n) for n in ns] for e in order]}
     kernel = _rows(con, f"""
         WITH k AS (
           SELECT {', '.join(KEYS)}, expert_rule, tau, layer, truck_factor, files, holders_kept,
                  row_number() OVER (PARTITION BY {', '.join(KEYS)}, expert_rule, tau, layer
                                     ORDER BY subsystem_rule) AS rn
-          FROM sw WHERE subsystem = '(all)')
+          FROM sw WHERE subsystem = {_lit(KERNEL)})
         SELECT {', '.join(KEYS)}, expert_rule, tau, layer, truck_factor, files, holders_kept
         FROM k WHERE rn = 1
         ORDER BY {', '.join(KEYS)}, expert_rule <> {_lit(SHARE_RULE)}, tau, layer DESC""")
@@ -511,7 +580,9 @@ def run_meta(con, run: Path, sources: dict, commit: str | None) -> dict:
     if meta["config"]:
         meta["config"].pop("orgdb_cache", None)
     cost_paths = [tables / "cost.parquet"] if (tables / "cost.parquet").is_file() else sorted((run / "cost").glob("*.parquet"))
-    cost_paths += sorted((run / "sweep" / "cost").glob("*.parquet")) + sorted((run / "orgs" / "cost").glob("*.parquet"))
+    for d in ("sweep/cost", "orgs/cost", "measure-extra/cost", "history-views/ages/cost",
+              "history-views/activity/cost", "history-views/trailers/cost"):
+        cost_paths += sorted((run / d).glob("*.parquet"))
     cost = []
     for p in cost_paths:
         cost += [{k: _num(v) for k, v in row.items()} for row in _rows(con, f"SELECT * FROM read_parquet({_lit(p)})")]
@@ -526,8 +597,236 @@ def run_meta(con, run: Path, sources: dict, commit: str | None) -> dict:
     return meta
 
 
+# ---------- history views ----------
+
+def _idx(index: dict[str, int], sub: str) -> int | None:
+    return -1 if sub == KERNEL else index.get(sub)
+
+
+def history_views(con, run: Path, names: dict[str, list[str]], firm_ids: dict[str, int]) -> tuple[dict, list[str]]:
+    """Age slices, yearly activity, trailers and self-review of ``history-views/`` per
+    combination and rule, one row per subsystem (index into ``names[rule]``, -1 for the kernel)."""
+    root = run / "history-views"
+    index = {rule: {n: i for i, n in enumerate(ns)} for rule, ns in names.items()}
+    out: dict = {"ages": {}, "slices": {}, "activity": {}, "trailers": {}, "self_review": {},
+                 "trailer_names": [], "stats": {}}
+    srcs: list[str] = []
+    fid = lambda x: None if x is None else firm_ids.setdefault(x, len(firm_ids))  # noqa: E731
+    for p in sorted(root.glob(f"ages/*/{FULL_ATTRIBUTION}.parquet")):
+        aff = p.parent.name
+        srcs.append(_rel(p, run))
+        rows = con.execute(f"""
+            SELECT attribution, identity, subsystem_rule, subsystem, slice_order, age_slice,
+                   slice_start, slice_end,
+                   max(units_all) FILTER (layer = 'person'), max(subsystem_share) FILTER (layer = 'person'),
+                   max(truck_factor) FILTER (layer = 'person'), max(truck_factor) FILTER (layer = 'firm'),
+                   max(pony_factor) FILTER (layer = 'person'), max(coverage) FILTER (layer = 'firm'),
+                   max(top_firm) FILTER (layer = 'firm'), max(top_firm_share) FILTER (layer = 'firm'),
+                   max(holders_kept) FILTER (layer = 'person'),
+                   max(holders_kept) FILTER (layer = 'firm')
+            FROM read_parquet({_lit(p)})
+            WHERE coalesce(expert_rule, {_lit(SHARE_RULE)}) = {_lit(SHARE_RULE)}
+            GROUP BY ALL ORDER BY 3, 4, 5""").fetchall()
+        for (a, ident, rule, sub, so, label, s0, s1, u, sh, ptf, ftf, pony, cov, tf, tfs,
+             ph, fh) in rows:
+            if rule not in index:
+                continue
+            i = _idx(index[rule], sub)
+            if i is None:
+                continue
+            out["slices"].setdefault(str(so), {"label": label, "start": str(s0)[:10] if s0 else None,
+                                               "end": str(s1)[:10] if s1 else None})
+            t = out["ages"].setdefault(_key(a, ident, aff, rule), {c: [] for c in (
+                "i", "sl", "u", "sh", "ptf", "ftf", "pony", "cov", "tf", "tfs", "ph", "fh")})
+            for c, v in zip(t, (i, so, u, sh, ptf, ftf, pony, cov, fid(tf), tfs, ph, fh)):
+                t[c].append(_num(v, 3))
+    for p in sorted(root.glob("activity/*/yearly.parquet")):
+        aff = p.parent.name
+        srcs.append(_rel(p, run))
+        top = p.with_name("top_yearly.parquet")
+        tops: dict = {}
+        if top.is_file():
+            for ident, rule, sub, y, firm in con.execute(f"""
+                SELECT identity, subsystem_rule, subsystem, year(period_start), firm
+                FROM read_parquet({_lit(top)}) WHERE layer = 'firm' AND rank = 1""").fetchall():
+                tops[(ident, rule, sub, y)] = firm
+        rows = con.execute(f"""
+            SELECT identity, subsystem_rule, subsystem, year(period_start) AS y,
+                   max(commits) FILTER (layer = 'person'), max(active_holders) FILTER (layer = 'person'),
+                   max(active_holders) FILTER (layer = 'firm'), max(top1_share) FILTER (layer = 'firm')
+            FROM read_parquet({_lit(p)}) GROUP BY ALL ORDER BY 2, 3, 4""").fetchall()
+        for ident, rule, sub, y, c, pa, fa, f1 in rows:
+            if rule not in index:
+                continue
+            i = _idx(index[rule], sub)
+            if i is None:
+                continue
+            t = out["activity"].setdefault(_key(ident, aff, rule), {c: [] for c in (
+                "i", "y", "c", "pa", "fa", "f1", "ft")})
+            for col, v in zip(t, (i, y, c, pa, fa, f1, fid(tops.get((ident, rule, sub, y))))):
+                t[col].append(_num(v, 3))
+    trailer_ix: dict[str, int] = {}
+    for p in sorted(root.glob("trailers/*/trailer_concentration.parquet")):
+        aff = p.parent.name
+        srcs.append(_rel(p, run))
+        rows = con.execute(f"""
+            SELECT identity, rule, subsystem, trailer,
+                   max(trailers) FILTER (layer = 'person'),
+                   max(holders) FILTER (layer = 'person'), max(holders) FILTER (layer = 'firm'),
+                   max(elephant_factor) FILTER (layer = 'person'), max(elephant_factor) FILTER (layer = 'firm'),
+                   max(top_holder) FILTER (layer = 'firm'), max(top_share) FILTER (layer = 'firm')
+            FROM read_parquet({_lit(p)}) GROUP BY ALL ORDER BY 2, 3, 4""").fetchall()
+        for ident, rule, sub, tr, n, ph, fh, pef, fef, ftid, ftop in rows:
+            if rule not in index:
+                continue
+            i = _idx(index[rule], sub)
+            if i is None:
+                continue
+            t = out["trailers"].setdefault(_key(ident, aff, rule), {c: [] for c in (
+                "i", "tr", "n", "ph", "fh", "pef", "fef", "ft", "ftop")})
+            for col, v in zip(t, (i, trailer_ix.setdefault(tr, len(trailer_ix)), n, ph, fh, pef, fef,
+                                  fid(ftid), ftop)):
+                t[col].append(_num(v, 3))
+        sr = p.with_name("trailer_self_review.parquet")
+        if sr.is_file():
+            srcs.append(_rel(sr, run))
+            for ident, rule, sub, tr, reviews, own, pairs, same, share in con.execute(f"""
+                SELECT identity, rule, subsystem, trailer, reviews, own_reviews, firm_pairs, same_firm,
+                       self_review_share FROM read_parquet({_lit(sr)}) ORDER BY 2, 3, 4""").fetchall():
+                if rule not in index:
+                    continue
+                i = _idx(index[rule], sub)
+                if i is None:
+                    continue
+                t = out["self_review"].setdefault(_key(ident, aff, rule), {c: [] for c in (
+                    "i", "tr", "n", "own", "pairs", "same", "share")})
+                for col, v in zip(t, (i, trailer_ix.setdefault(tr, len(trailer_ix)), reviews, own, pairs,
+                                      same, share)):
+                    t[col].append(_num(v, 3))
+    out["trailer_names"] = list(trailer_ix)
+    for view in ("ages", "activity", "trailers"):
+        st = root / view / "stats.json"
+        if st.is_file():
+            try:
+                out["stats"][view] = json.loads(st.read_text())
+            except ValueError:
+                pass
+    return out, srcs
+
+
+# ---------- patch flow ----------
+
+_SVG_DROP = re.compile(r"<script\b.*?</script\s*>|<foreignObject\b.*?</foreignObject\s*>", re.S | re.I)
+_SVG_ON = re.compile(r"""\son[a-z]+\s*=\s*("[^"]*"|'[^']*')""", re.I)
+_SVG_HREF = re.compile(r"""(xlink:)?href\s*=\s*("https?:[^"]*"|'https?:[^']*')""", re.I)
+
+
+def clean_svg(text: str) -> str:
+    """The SVG without scripts, event attributes or links to the network."""
+    text = _SVG_DROP.sub("", text)
+    text = re.sub(r"<\?xml[^>]*>|<!DOCTYPE[^>]*>", "", text)
+    text = _SVG_ON.sub("", text)
+    return _SVG_HREF.sub("", text)
+
+
+def _safe_json(obj):
+    if isinstance(obj, dict):
+        return {k: _safe_json(v) for k, v in obj.items()
+                if not any(u in str(k).lower() for u in UNSAFE_COLUMNS)}
+    if isinstance(obj, list):
+        return [_safe_json(v) for v in obj]
+    return _num(obj, 6)
+
+
+PATCHFLOW_TABLES = ("trees", "authority", "merges")
+PATCHFLOW_DROP = ("commit", "merge", "parent_merge")
+_HEX_ID = re.compile(r'"[0-9a-f]{16}"')
+
+
+def _holds_id(v, ids: set[str]) -> bool:
+    """A value that is or holds a person id: a known id, or any quoted 16-hex string."""
+    if isinstance(v, str):
+        return v in ids or bool(PERSON_ID.fullmatch(v)) or bool(leaked_ids(v, ids)) or bool(_HEX_ID.search(v))
+    if isinstance(v, (list, dict)):
+        text = json.dumps(v, default=str)
+        return bool(leaked_ids(text, ids)) or bool(_HEX_ID.search(text))
+    return False
+
+
+def patchflow(con, run: Path, ids: set[str]) -> dict | None:
+    """The tables, the SVG diagram and the graph size of ``patchflow/``, when it exists.
+
+    Columns with a person id in any value (puller, owner, owner_shares, ...) are left out, as are
+    commit hashes;
+    ``tree_shares`` (JSON text) becomes the 5 largest ``[tree, patches, share]``."""
+    root = run / "patchflow"
+    if not root.is_dir():
+        return None
+    out: dict = {"source": _rel(root, run), "tables": {}, "svg": None, "graph": None, "dropped": {}}
+    for name in PATCHFLOW_TABLES:
+        p = root / f"{name}.parquet"
+        if not p.is_file():
+            continue
+        order = [r[0] for r in con.execute(f"DESCRIBE SELECT * FROM read_parquet({_lit(p)})").fetchall()]
+        cols = [c for c in order
+                if c not in ("release", *PATCHFLOW_DROP) and not any(u in c.lower() for u in ("email", "person_id", "name_raw"))]
+        rows = _rows(con, f"SELECT {', '.join(chr(34) + c + chr(34) for c in cols)} "
+                          f"FROM read_parquet({_lit(p)}) LIMIT {PATCHFLOW_ROWS}")
+        bad = {c for r in rows for c, v in r.items() if _holds_id(v, ids)}
+        out["dropped"][name] = sorted(bad)
+        cols = [c for c in cols if c not in bad]
+        for r in rows:
+            for c in list(r):
+                v = r[c]
+                if c == "tree_shares" and isinstance(v, str):
+                    try:
+                        lst = json.loads(v)
+                        r[c] = [[x.get("tree_id"), x.get("patches"), _num(x.get("share"), 3)] for x in lst[:5]]
+                    except (ValueError, AttributeError):
+                        r[c] = None
+                elif hasattr(v, "isoformat"):
+                    r[c] = v.isoformat()[:10]
+                elif isinstance(v, (list, dict)):
+                    r[c] = json.loads(json.dumps(_safe_json(v), default=str))
+        out["tables"][name] = columnar(rows, cols)
+    svgs = [root / f"patchflow-{run.name}.svg"] if (root / f"patchflow-{run.name}.svg").is_file() else sorted(root.glob("*.svg"))
+    if svgs and svgs[0].stat().st_size <= MAX_SVG:
+        out["svg"] = clean_svg(svgs[0].read_text(errors="replace"))
+        out["svg_source"] = _rel(svgs[0], run)
+    for p in sorted(root.glob("*.json")):
+        try:
+            g = json.loads(p.read_text())
+        except ValueError:
+            continue
+        if isinstance(g, dict) and ("nodes" in g or "edges" in g):
+            out["graph"] = {"nodes": len(g.get("nodes") or []), "edges": len(g.get("edges") or [])}
+            out["graph_source"] = _rel(p, run)
+            break
+    st = root / "stats.json"
+    if st.is_file():
+        try:
+            out["stats"] = _safe_json(json.loads(st.read_text()))
+        except ValueError:
+            pass
+    if not (out["tables"] or out["svg"]):
+        return None
+    return out
+
+
+def firm_labels(con, run: Path, ids: list[str]) -> dict[str, str]:
+    """Display names of the firm ids, from ``orgs/*/org_summary.parquet``."""
+    paths = sorted((run / "orgs").glob("*/org_summary.parquet"))
+    if not paths:
+        return {}
+    want = set(ids)
+    return {i: n for i, n in con.execute(f"""SELECT org_id, any_value(name) FROM read_parquet({_paths(paths)},
+                union_by_name = true) WHERE name IS NOT NULL GROUP BY 1""").fetchall() if i in want and n}
+
+
 def build_release(tag: str, roots: list[Path], memory_limit: str, floor: int,
-                  mirror: Path | None) -> tuple[dict, set[str]]:
+                  mirror: Path | None, lite: bool = False) -> tuple[dict, dict, set[str]]:
+    """One release of the bundle, its history views and its person ids. ``lite`` (a release
+    to compare with): person curves of ``FULL_ATTRIBUTION`` only."""
     run = find_run(tag, roots)
     sources = measure_sources(run)
     log.info("%s: %s (%d metrics files)", tag, sources["source"], len(sources["metrics"]))
@@ -550,30 +849,41 @@ def build_release(tag: str, roots: list[Path], memory_limit: str, floor: int,
         ids = person_ids(con) if sources["holders"] else set()
         combos = _rows(con, f"SELECT DISTINCT {', '.join(KEYS)} FROM mdef ORDER BY ALL")
         rules = [r[0] for r in con.execute("SELECT DISTINCT subsystem_rule FROM mdef ORDER BY 1").fetchall()]
+        names = subsystem_names(con)
         log.info("%s: subsystem tables", tag)
-        subs = subsystem_tables(con)
-        log.info("%s: top-k curves", tag)
-        pcurves, fcurves = curves(con, floor)
-        firm_names, tops = top_firms(con)
-        log.info("%s: expert sweep, tree, community map, organizations", tag)
-        sweep_data, kernel = expert_sweep(con, subs)
+        subs, kernel = subsystem_tables(con, names)
+        log.info("%s: firm units, top-k curves", tag)
+        firm_list, firms = firm_units(con, names)
+        pcurves, _ = curves(con, floor, names, lite)
+        log.info("%s: expert sweep, tree, community map, organizations, sections", tag)
+        sweep_data, kernel_sweep = expert_sweep(con, names)
         tree, tree_src = tree_tables(con, run)
         commit = release_commit(run, mirror)
         cmap = community_map(con, run, sources, commit, mirror)
         orgs = org_tables(con, run)
         secs = section_table(con, run)
+        over = overlap(con, sources)
+        log.info("%s: history views, patch flow", tag)
+        fids = {f: i for i, f in enumerate(firm_list)}
+        hist, hist_src = history_views(con, run, names, fids)
+        firm_list = list(fids)
+        flow = patchflow(con, run, ids)
+        labels = firm_labels(con, run, firm_list)
         meta = run_meta(con, run, sources, commit)
     finally:
         con.close()
     meta["sources"].update({"sweep": sweep_src, "tree": tree_src, "community_map": cmap["source"],
                             "orgs": orgs["sources"] if orgs else None,
-                            "sections": secs["source"] if secs else None})
+                            "sections": secs["source"] if secs else None,
+                            "history": hist_src, "patchflow": flow["source"] if flow else None})
     release = {"tag": tag, "meta": meta, "combos": combos, "rules": rules, "curve_floor": floor,
-               "subsystems": subs, "person_curves": pcurves, "firm_curves": fcurves,
-               "firm_names": firm_names, "top_firms": tops, "expert_sweep": sweep_data,
-               "expert_kernel": kernel, "tree": tree, "community_map": cmap["map"], "orgs": orgs,
-               "sections": secs}
-    return release, ids
+               "names": names, "subsystems": subs, "kernel": kernel, "overlap": over,
+               "firm_ids": firm_list, "firm_labels": labels, "firm_units": firms,
+               "person_curves": pcurves, "lite": lite, "expert_sweep": sweep_data,
+               "expert_kernel": kernel_sweep, "tree": tree, "community_map": cmap["map"], "orgs": orgs,
+               "sections": secs, "patchflow": flow,
+               "history_views": {k: sorted(hist[k]) for k in ("ages", "activity", "trailers", "self_review")}}
+    return release, hist, ids
 
 
 def kota_commit() -> str | None:
@@ -586,18 +896,20 @@ def kota_commit() -> str | None:
 
 def make_bundle(tags: list[str], roots: list[Path], *, memory_limit: str = "1.5GB",
                 floor: int = CURVE_FLOOR, mirror: Path | None = None,
-                limitations: Path | None = None) -> tuple[dict, set[str]]:
-    releases, ids = [], set()
-    for tag in tags:
-        rel, rel_ids = build_release(tag, roots, memory_limit, floor, mirror)
+                limitations: Path | None = None) -> tuple[dict, dict, set[str]]:
+    """The main bundle, the history bundle of each release (by tag) and the person ids."""
+    releases, history, ids = [], {}, set()
+    for n, tag in enumerate(tags):
+        rel, hist, rel_ids = build_release(tag, roots, memory_limit, floor, mirror, lite=n > 0)
         releases.append(rel)
+        history[tag] = {"schema": SCHEMA, "tag": tag, **hist}
         ids |= rel_ids
     bundle = {"schema": SCHEMA, "built": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
               "builder": {"kota_version": __version__, "kota_commit": kota_commit()},
               "releases": releases,
               "text": {"limitations": content.limitations(limitations),
                        "adapters": content.ADAPTERS}}
-    return bundle, ids
+    return bundle, history, ids
 
 
 def encode(bundle: dict) -> tuple[bytes, str]:
@@ -609,47 +921,58 @@ def leaked_ids(text: str, ids: set[str]) -> set[str]:
     return {m for m in PERSON_ID.findall(text) if m in ids}
 
 
-def render(b64: str, title: str, noindex: bool = False) -> str:
+def render(b64: str, title: str, noindex: bool = False, history: dict[str, str] | None = None) -> str:
     template = (HERE / "template.html").read_text()
     template = template.replace("@@HEAD@@", ROBOTS if noindex else "")
     vendor = "\n".join((VENDOR / f).read_text() for f in VENDOR_FILES)
     licenses = "\n\n".join(f"{f}\n{(VENDOR / f).read_text()}" for f in VENDOR_LICENSES)
     if "</script" in vendor.lower():
         raise BuildError("a vendored file holds '</script'")
+    blocks = "\n".join(f'<script type="application/octet-stream" class="kota-history" data-tag="{tag}">{b}</script>'
+                       for tag, b in (history or {}).items())
     parts = {"@@TITLE@@": title, "@@CSS@@": (HERE / "app.css").read_text(),
              "@@APP@@": (HERE / "app.js").read_text(), "@@BUNDLE@@": b64,
-             "@@LICENSES@@": licenses}
+             "@@LICENSES@@": licenses, "@@HISTORY@@": blocks}
     out = template
-    for k in ("@@TITLE@@", "@@CSS@@", "@@LICENSES@@", "@@BUNDLE@@", "@@APP@@"):
+    for k in ("@@TITLE@@", "@@CSS@@", "@@LICENSES@@", "@@HISTORY@@", "@@BUNDLE@@", "@@APP@@"):
         out = out.replace(k, parts[k])
     return out.replace("@@VENDOR@@", vendor)
 
 
 def build(tags: list[str], out: Path, roots: list[Path] | None = None, *, noindex: bool = False,
-          **kw) -> dict:
+          max_bytes: int = MAX_BYTES, **kw) -> dict:
     roots = roots or default_roots()
-    bundle, ids = make_bundle(tags, roots, **kw)
+    bundle, history, ids = make_bundle(tags, roots, **kw)
     raw, b64 = encode(bundle)
     leak = leaked_ids(raw.decode(), ids)
     if leak:
         raise BuildError(f"{len(leak)} person ids are in the bundle")
-    html = render(b64, f"KOTA explorer, {', '.join(tags)}", noindex=noindex)
+    hist_b64, hist_raw = {}, 0
+    for tag, h in history.items():
+        hr, hb = encode(h)
+        if leaked_ids(hr.decode(), ids):
+            raise BuildError(f"person ids are in the history views of {tag}")
+        hist_b64[tag], hist_raw = hb, hist_raw + len(hb)
+    html = render(b64, f"KOTA explorer, {', '.join(tags)}", noindex=noindex, history=hist_b64)
     if leaked_ids(html, ids):
         raise BuildError("a person id is in the page")
-    if len(html.encode()) > MAX_BYTES:
-        raise BuildError(f"the page is {len(html.encode())} bytes, above {MAX_BYTES}")
+    if len(html.encode()) > max_bytes:
+        raise BuildError(f"the page is {len(html.encode())} bytes, above {max_bytes}")
     out = Path(out).expanduser()
     out.parent.mkdir(parents=True, exist_ok=True)
     tmp = out.with_name(f".{out.name}.tmp")
     tmp.write_text(html)
     os.replace(tmp, out)
     return {"out": str(out), "bytes": len(html.encode()), "bundle_json_bytes": len(raw),
-            "bundle_b64_bytes": len(b64), "person_ids_checked": len(ids)}
+            "bundle_b64_bytes": len(b64), "history_b64_bytes": hist_raw,
+            "person_ids_checked": len(ids)}
 
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="python -m kota.site.build", description=__doc__.split("\n")[0])
     ap.add_argument("--release", action="append", required=True, help="run tag; repeat for more runs")
+    ap.add_argument("--compare", action="append", default=[],
+                    help="run tag of a release to compare with; selectable like --release, listed after it")
     ap.add_argument("--out", required=True, type=Path)
     ap.add_argument("--runs-root", action="append", type=Path, help="where run directories are")
     ap.add_argument("--memory-limit", default="1.5GB")
@@ -658,15 +981,17 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--mirror", type=Path, default=Path.home() / "Projects" / "kota-work" / "linux.git")
     ap.add_argument("--limitations", type=Path, help="a LIMITATIONS.md to read the numbered limits from")
     ap.add_argument("--min-mem-gb", type=float, default=MIN_MEM_GB)
+    ap.add_argument("--max-mb", type=float, default=MAX_BYTES / 1024 / 1024, help="largest page size")
     ap.add_argument("--noindex", action="store_true",
                     help='add <meta name="robots" content="noindex, nofollow"> to the page')
     args = ap.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
     wait_for_memory(args.min_mem_gb)
+    tags = list(dict.fromkeys(args.release + args.compare))
     try:
-        info = build(args.release, args.out, args.runs_root, memory_limit=args.memory_limit,
+        info = build(tags, args.out, args.runs_root, memory_limit=args.memory_limit,
                      floor=args.curve_floor, mirror=args.mirror, limitations=args.limitations,
-                     noindex=args.noindex)
+                     noindex=args.noindex, max_bytes=int(args.max_mb * 1024 * 1024))
     except BuildError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
