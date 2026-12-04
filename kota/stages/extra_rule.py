@@ -6,11 +6,14 @@ The run's published tables keep their rows. For each attribution, identity and a
 the run config, the measure stage runs with this one rule and writes under
 ``runs/<tag>/measure-extra/<rule>/<attribution>/<identity>/<affiliation>/``; the parts are then
 merged into ``runs/<tag>/tables/extra/{holders,metrics,files}.parquet`` (``union_by_name``),
-with the rows of other extra rules kept.
+with the rows of other extra rules kept. Every merged row has a ``unit_filter`` column: ``all``
+unless the part was measured with a unit filter (``kota.stages.unit_filter``).
 
 ``adaptive-dir-*`` rules need the size of each file: they take the ``cregit-tokens`` units of
 ``tables/files.parquet``, so the folders are the same for every attribution, and MAINTAINERS
 comes from ``tables/sections.parquet`` (as in ``kota.adapters.adaptive_report``).
+``patchflow-tree-*`` rules read ``patchflow-tree/file_trees.parquet``
+(``python -m kota.stages.patchflow_tree``).
 """
 
 from __future__ import annotations
@@ -24,6 +27,7 @@ from pathlib import Path
 import duckdb
 
 TABLES = ("holders", "metrics", "files")
+ALL_UNITS = "all"
 SIZE_ATTRIBUTION = "cregit-tokens"
 
 
@@ -38,6 +42,8 @@ def build_adapter(rule: str, run_dir: Path, memory_limit: str):
     if rule.startswith("adaptive-dir"):
         sizes, universe, text, _ = load(run_dir / "tables", SIZE_ATTRIBUTION, memory_limit)
         return make_subsystem_adapter(rule, sizes=sizes, text=text or None, files=universe)
+    if rule.startswith("patchflow-tree"):
+        return make_subsystem_adapter(rule, path=run_dir / "patchflow-tree" / "file_trees.parquet")
     return make_subsystem_adapter(rule)
 
 
@@ -56,9 +62,11 @@ def merge(run_dir: Path, rule: str, memory_limit: str) -> dict:
             if not parts:
                 continue
             tmp = out / f".{t}.parquet.tmp"
-            src = "[" + ", ".join(_lit(p) for p in parts) + "]"
-            con.execute(f"COPY (SELECT * FROM read_parquet({src}, union_by_name = true)) "
-                        f"TO {_lit(tmp)} (FORMAT parquet, COMPRESSION zstd)")
+            src = f"read_parquet([{', '.join(_lit(p) for p in parts)}], union_by_name = true)"
+            cols = [r[0] for r in con.execute(f"DESCRIBE SELECT * FROM {src}").fetchall()]
+            sel = (f"* REPLACE (coalesce(unit_filter, {_lit(ALL_UNITS)}) AS unit_filter)" if "unit_filter" in cols
+                   else f"*, {_lit(ALL_UNITS)} AS unit_filter")
+            con.execute(f"COPY (SELECT {sel} FROM {src}) TO {_lit(tmp)} (FORMAT parquet, COMPRESSION zstd)")
             os.replace(tmp, out / f"{t}.parquet")
             counts[t] = con.execute(f"SELECT count(*) FROM read_parquet({_lit(out / f'{t}.parquet')})").fetchone()[0]
     finally:

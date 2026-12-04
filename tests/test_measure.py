@@ -410,3 +410,21 @@ def test_doa_needs_history_and_known_rules(tmp_path):
     for bad in ([("share", None)], [("share", 0)], [("doa-avelino-2016", 0.1)], [("x", 0.1)], []):
         with pytest.raises(ValueError):
             measure(units, expert_rules=bad, history=tmp_path / "none.parquet", **kw)
+
+
+def test_unit_filter_keeps_only_the_accepted_files(tmp_path):
+    from kota.filetypes import unit_filter
+
+    units = write_units(tmp_path / "units.parquet")
+    out = measure(units, release="v0.1", attribution="test-tokens", subsystems=[NetOnly(), TopDirAdapter(1)],
+                  identity=FakeIdentity(), affiliation=FakeAffiliation(), out_dir=tmp_path / "out",
+                  memory_limit="256MB", unit_filter=unit_filter("code"))
+    holders, metrics, files = read(out["holders"]), read(out["metrics"]), read(out["files"])
+    assert list(metrics[0])[:6] == ["release", "attribution", "identity", "affiliation", "tie_break", "unit_filter"]
+    assert {r["unit_filter"] for rows in (holders, metrics, files) for r in rows} == {"code"}
+    assert {r["path"] for r in files} == {"net/core/a.c", "net/core/b.c", "drivers/x/c.c"}  # README is documentation
+    top = {(r["subsystem_rule"], r["subsystem"]) for r in metrics}
+    assert ("top-dir-1", "(root)") not in top and ("top-dir-1", "net") in top
+    kernel = sum(r["units"] for r in holders if r["subsystem"] == ALL and r["layer"] == "person"
+                 and r["subsystem_rule"] == "net-only")
+    assert kernel == 300

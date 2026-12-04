@@ -25,6 +25,13 @@ ADAPTERS = {
                     "the upper size; the small parts of a split folder form <folder>/(other); a folder "
                     "that one MAINTAINERS section covers exactly stays whole up to 4 times the upper "
                     "size; sizes are cregit-tokens units (adaptive-dir-<lower>-<upper>, here 50 k and 2 M)",
+    "patchflow-tree-top-2y": "a subsystem is a maintainer git tree: each file belongs to the tree that Linus "
+                             "pulled that carried most of the patches touching it in the releases of the 2 "
+                             "years before the tag (ties: more patches, the latest patch, the tree id); a file "
+                             "with no patch in the window takes the tree of most files of its folder, else "
+                             "(no recent patch) (kota.stages.patchflow_tree)",
+    "patchflow-tree-leaf-2y": "as patchflow-tree-top-2y, with the tree that applied each patch (the leaf of "
+                              "the merge walk) in place of the tree that Linus pulled",
     "share": "a holder is an expert of a file when it holds at least tau of the file's units",
     "doa-avelino-2016": "a holder is an expert of a file when its Degree of Authorship (Avelino et "
                         "al., ICPC 2016) is high enough",

@@ -23,6 +23,11 @@ Expert rules: every metrics row opens its metrics with ``expert_rule`` and ``tau
 τ = 0.05 alone. ``doa-avelino-2016`` (τ null) needs the ``history`` table
 (``kota.stages.history``); its experts are the DOA authors of each file, over the same files.
 
+Unit filter: ``unit_filter`` = (name, keep) measures only the files whose path ``keep``
+accepts (``kota.filetypes.unit_filter``, e.g. ``code``); every row then has a ``unit_filter``
+column after ``tie_break``. Without it (all files) the column is left out, as in the tables
+published before it existed; readers take a missing column as ``all``.
+
 Files: one row per file and subsystem rule; ``subsystems`` lists the rule's subsystems of the
 file, sorted, ``[]`` when none (``(all)`` is left out). ``person_top_share`` is of the file's
 units, ``firm_units``/``firm_holders``/``firm_top_share`` count firms only (``NON_FIRMS``
@@ -36,7 +41,7 @@ from __future__ import annotations
 import os
 import shutil
 from collections import defaultdict
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 
 import duckdb
@@ -122,6 +127,13 @@ def _map_holders(con, identity: IdentityAdapter, affiliation: AffiliationAdapter
           ON coalesce(u.author_email, '') = o.author_email
          AND u.author_time IS NOT DISTINCT FROM o.author_time
         GROUP BY ALL""")
+
+
+def _filter_paths(con, keep: Callable[[str], bool]) -> None:
+    paths = [r[0] for r in con.execute("SELECT DISTINCT path FROM kota_fh").fetchall()]
+    _table(con, "kota_keep", {"path": ("VARCHAR", [p for p in paths if keep(p)])})
+    con.execute("DELETE FROM kota_fh WHERE path NOT IN (SELECT path FROM kota_keep)")
+    con.execute("DROP TABLE kota_keep")
 
 
 def _partition(con, subsystems: Sequence[SubsystemAdapter]) -> dict[str, dict[str, list[str]]]:
@@ -257,13 +269,15 @@ def measure(
     files: bool = True,
     expert_rules: Sequence[tuple[str, float | None]] = EXPERT_RULES,
     history: str | os.PathLike | None = None,
+    unit_filter: tuple[str, Callable[[str], bool]] | None = None,
 ) -> dict[str, Path]:
     """Write ``holders``, ``metrics`` and, with ``files``, ``files`` Parquet under ``out_dir``.
 
     ``units`` is a Parquet path or a DuckDB relation with the columns path, commit,
     author_name, author_email, author_time and count; a relation needs ``con``, the
     connection that made it. ``tie_break`` goes to ``metrics.summary``. ``expert_rules`` are
-    (``share``, τ) or (``doa-avelino-2016``, None) pairs; DOA needs ``history``. Returns the paths.
+    (``share``, τ) or (``doa-avelino-2016``, None) pairs; DOA needs ``history``. ``unit_filter``
+    is (name, keep): only the paths that ``keep`` accepts are measured. Returns the paths.
     """
     if tie_break not in TIE_BREAKS:
         raise ValueError(f"tie_break must be one of {TIE_BREAKS}, not {tie_break!r}")
@@ -274,6 +288,8 @@ def measure(
         raise ValueError(f"{DOA_RULE} needs the history table")
     keys = {"release": release, "attribution": attribution, "identity": identity.name,
             "affiliation": affiliation.name, "tie_break": tie_break}
+    if unit_filter is not None:
+        keys["unit_filter"] = unit_filter[0]
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     con, own = _attach_units(units, con)
@@ -283,6 +299,8 @@ def measure(
         if own:
             con.execute(f"SET temp_directory={_lit(tmp)}")
         _map_holders(con, identity, affiliation)
+        if unit_filter is not None:
+            _filter_paths(con, unit_filter[1])
         parts = _partition(con, subsystems)
         tables = ("holders", "metrics", "files") if files else ("holders", "metrics")
         paths = {t: out_dir / f"{t}.parquet" for t in tables}

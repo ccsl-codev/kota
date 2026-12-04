@@ -36,15 +36,19 @@ Rules added here:
 * The puller of a merge is its committer. The owner is the tagger of the merged tag, else the
   committer of the merged head, else the merge author. A tree row takes the puller and owner
   that carried most of its patches. The mainline is owned by the committer of ``--to``.
-* A kernel.org address is a maintainer account, not an employer (orgdb 4.9 gives it to the
-  Linux Foundation). The firm of a person seen with one is the firm of most of that person's
-  author and committer commits of the ``HISTORY_YEARS`` before ``--to``, other addresses
-  only (``person_firms``); with none, it is ``unknown``. ``owner_firm_email`` keeps the
-  e-mail's firm. This applies to authors, pullers and owners.
+* Firms come from the affiliation adapter, as in every other stage: orgdb 4.9 gives a
+  kernel.org address to the Linux Foundation, and so does this stage by default (the
+  author's choice of 2026-12-04). ``owner_firm`` and ``owner_firm_email`` are then equal.
+* Option ``--korg-reassign`` (``korg_reassign=True``), off by default: a kernel.org address
+  counts as a maintainer account, not an employer. The firm of a person seen with one is the
+  firm of most of that person's author and committer commits of the ``HISTORY_YEARS`` before
+  ``--to``, other addresses only (``person_firms``); with none, it is ``unknown``.
+  ``owner_firm_email`` keeps the e-mail's firm. This applies to authors, pullers and owners.
 * ``same_firm`` counts patches whose author firm is the owner firm of the merge they flowed
   out by; it is empty when that firm is one of ``NON_FIRMS``.
 
-Tables in ``runs/<to>/patchflow/``: ``trees``, ``merges``, ``tree_patches``, ``authority``;
+Tables in ``runs/<to>/patchflow/`` (``runs/<to>/patchflow/korg-reassign/`` with
+``--korg-reassign``): ``trees``, ``merges``, ``tree_patches``, ``authority``;
 ``patchflow-<to>.svg`` and ``patchflow-<to>.json``. Persons are pseudonyms; no table holds a
 name or e-mail.
 """
@@ -427,12 +431,14 @@ def patch_flow(
     out_dir: str | os.PathLike,
     memory_limit: str = "1GB",
     history: Iterable[tuple[str, str]] | None = None,
+    korg_reassign: bool = False,
 ) -> dict:
     """Write the ``TABLES`` to ``out_dir`` and return the flow, the row counts and kernel figures.
 
     ``code_holders`` maps (affiliation, maintainers-section subsystem) to firm -> code units.
     ``history`` holds one (name, e-mail) per commit and role for ``person_firms``; the range
-    commits when None.
+    commits when None. It is read only with ``korg_reassign``; without it every firm is the
+    affiliation adapter's firm of the e-mail.
     """
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -494,13 +500,13 @@ def patch_flow(
                                                "commit": c, "direct": c in n.commits,
                                                "author": pid((commits[c].an, commits[c].ae)),
                                                "author_time": commits[c].at})
-    if history is None:
-        history = [p for c in commits.values() for p in ((c.an, c.ae), (c.cn, c.ce))]
-    history = Counter(history)
-    resolved_stats: dict[str, dict] = {}
+    if korg_reassign:
+        if history is None:
+            history = [p for c in commits.values() for p in ((c.an, c.ae), (c.cn, c.ce))]
+        history = Counter(history)
     for aff in affiliations:
         firm: dict[str, str] = {}
-        relay_firm = person_firms(history, identity, aff, pid)
+        relay_firm = person_firms(history, identity, aff, pid) if korg_reassign else {}
 
         def org_email(p: tuple[str, str] | None) -> str | None:
             if p is None:
@@ -510,7 +516,7 @@ def patch_flow(
             return firm[p[1]]
 
         def org(p: tuple[str, str] | None) -> str | None:
-            if p is not None and email_domain(p[1]) in RELAY_DOMAINS:
+            if korg_reassign and p is not None and email_domain(p[1]) in RELAY_DOMAINS:
                 return relay_firm.get(pid(p), UNKNOWN)
             return org_email(p)
 
@@ -616,7 +622,8 @@ def patch_flow(
         relay = [o for o in owners if email_domain(o[1]) in RELAY_DOMAINS]
         kernel[aff.name] = {"same_firm_share_rows": same_kept / same_total if same_total else None,
                             "same_firm_base_rows": same_total, "owners": len(owners), "owners_relay_email": len(relay),
-                            "owners_relay_resolved": sum(pid(o) in relay_firm for o in relay)}
+                            "korg_reassign": korg_reassign,
+                            "owners_relay_resolved": sum(pid(o) in relay_firm for o in relay) if korg_reassign else None}
     con = duckdb.connect()
     counts = {}
     try:
@@ -877,6 +884,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--memory-limit", default="1GB")
     ap.add_argument("--min-available-gb", type=float, default=4.0)
     ap.add_argument("--treeplot", type=Path, help="treeplot's text output for the same range, to compare")
+    ap.add_argument("--korg-reassign", action="store_true",
+                    help="give a kernel.org address the firm of the person's other addresses (off: the orgdb firm)")
     args = ap.parse_args(argv)
     config = load_config()
     config["memory_limit"] = args.memory_limit
@@ -884,22 +893,24 @@ def main(argv: list[str] | None = None) -> int:
     while (avail := runner.system.mem_available_gb()) < args.min_available_gb:
         print(f"MemAvailable {avail:.1f} GB < {args.min_available_gb} GB, waiting", flush=True)
         time.sleep(60)
-    out_dir = runner.dir / "patchflow"
+    out_dir = runner.dir / "patchflow" / ("korg-reassign" if args.korg_reassign else "")
     out_dir.mkdir(parents=True, exist_ok=True)
     to_sha = runner.commit
     rules = {a.name: a for a in runner._subsystems_for(args.identity)}
-    settings = {"from": args.frm, "to": args.to, "memory_limit": args.memory_limit, "identity": args.identity}
+    settings = {"from": args.frm, "to": args.to, "memory_limit": args.memory_limit, "identity": args.identity,
+                "korg_reassign": args.korg_reassign}
     with cost.measure(out_dir / "cost", args.to, "patchflow", settings, out_dir=out_dir) as row:
         commits = read_commits(runner.mirror, args.frm, to_sha)
         merges = read_merges(runner.mirror, [s for s, c in commits.items() if len(c.parents) > 1])
-        history = read_history(runner.mirror, to_sha, commits[to_sha].ct - HISTORY_YEARS * 365 * 86400)
+        history = (read_history(runner.mirror, to_sha, commits[to_sha].ct - HISTORY_YEARS * 365 * 86400)
+                   if args.korg_reassign else None)
         result = patch_flow(
             release=args.to, commits=commits, merges=merges, to_sha=to_sha,
             identity=runner._identity(args.identity),
             affiliations=[runner._affiliation(a) for a in args.affiliations or config["affiliations"]],
             sections=rules[SECTION_RULE], adaptive=build_adapter(ADAPTIVE_RULE, runner.dir, args.memory_limit),
             code_holders=_code_holders(runner.dir / "tables", args.identity, args.memory_limit),
-            out_dir=out_dir, memory_limit=args.memory_limit, history=history)
+            out_dir=out_dir, memory_limit=args.memory_limit, history=history, korg_reassign=args.korg_reassign)
     aff0 = (args.affiliations or config["affiliations"])[0]
     trees = [r for r in result["tables"]["trees"] if r["affiliation"] == aff0]
     graph = flow_graph(trees)
@@ -916,7 +927,8 @@ def main(argv: list[str] | None = None) -> int:
     app = {"release": args.to, "from": args.frm, "to": args.to, "commit": to_sha, "affiliation": aff0,
            "trees": n_trees, "patches": total, **graph}
     (out_dir / f"patchflow-{args.to}.json").write_text(json.dumps(app, indent=1) + "\n")
-    stats = {"from": args.frm, "to": args.to, "commit": to_sha, "commits": len(commits),
+    stats = {"from": args.frm, "to": args.to, "commit": to_sha, "korg_reassign": args.korg_reassign,
+             "commits": len(commits),
              "merges_in_range": len(merges), "external_merges": len(result["tables"]["merges"]),
              "rows": result["rows"], "kernel": result["kernel"], "wall_s": row["wall_s"],
              "peak_child_rss_mb": row["peak_rss_mb"]}

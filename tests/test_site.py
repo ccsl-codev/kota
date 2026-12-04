@@ -321,3 +321,39 @@ def test_real_page_has_no_person_ids_and_fits():
     assert len(ids) > 1000
     raw = json.dumps(decode(html))
     assert not site.leaked_ids(raw, ids) and not site.leaked_ids(html, ids)
+
+
+def test_unit_filter_rows_and_type_mix(tmp_path):
+    run = make_run(tmp_path / "runs")
+    t, x = run / "tables", run / "tables" / "extra"
+    x.mkdir(parents=True)
+    with duckdb.connect() as con:
+        con.execute(f"COPY (SELECT * REPLACE (CASE WHEN subsystem_rule = 'maintainers-section' THEN "
+                    f"[split_part(path, '/', 1)] ELSE subsystems END AS subsystems) FROM '{t / 'files.parquet'}') "
+                    f"TO '{t / 'files2.parquet'}' (FORMAT parquet)")
+        (t / "files2.parquet").replace(t / "files.parquet")
+        for name in ("metrics", "holders", "files"):
+            con.execute(f"COPY (SELECT *, 'code' AS unit_filter FROM '{t / (name + '.parquet')}' "
+                        f"WHERE subsystem_rule = 'maintainers-section' AND (subsystem IS NULL OR subsystem <> 'sound')) "
+                        f"TO '{x / (name + '.parquet')}' (FORMAT parquet)") if name != "files" else \
+                con.execute(f"COPY (SELECT *, 'code' AS unit_filter FROM '{t / 'files.parquet'}' "
+                            f"WHERE subsystem_rule = 'maintainers-section' AND path <> 'sound/c.c') "
+                            f"TO '{x / 'files.parquet'}' (FORMAT parquet)")
+        con.execute(f"COPY (SELECT 'vt' AS release, unnest(['net/a.c', 'net/b.c', 'sound/c.c']) AS path, "
+                    f"unnest(['code', 'header', 'code']) AS filetype) TO '{t / 'filetypes.parquet'}' (FORMAT parquet)")
+    out = tmp_path / "site" / "x.html"
+    site.build(["vt"], out, [tmp_path / "runs"], mirror=None)
+    rel = decode(out.read_text())["releases"][0]
+    assert rel["unit_filters"] == ["code"]
+    key = "cregit-tokens|cregit-unify|orgdb-4.9|maintainers-section"
+    names = rel["names"]["maintainers-section"]
+    assert key + "#code" in rel["subsystems"] and key + "#code" in rel["kernel"]
+    code_units = dict(zip(names, rel["subsystems"][key + "#code"]["units"]))
+    all_units = dict(zip(names, rel["subsystems"][key]["units"]))
+    assert code_units["net"] == all_units["net"] and code_units["sound"] is None and all_units["sound"] is not None
+    assert key + "#code" in rel["firm_units"]
+    assert rel["overlap"]["maintainers-section"]["files"] == 3  # the code rows are not counted twice
+    mix = rel["type_mix"]["maintainers-section"]
+    types = rel["filetypes"]
+    got = {names[i]: [(types[m[j]], m[j + 1]) for j in range(0, len(m), 2)] for i, m in enumerate(mix) if m}
+    assert got == {"net": [("code", 100), ("header", 100)], "sound": [("code", 100)]}

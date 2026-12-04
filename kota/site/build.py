@@ -15,7 +15,8 @@ the source code. The check looks for the person holder ids only, so these names 
 Sources, per run directory, in this order (the first that exists wins):
 
 1. ``tables/{metrics,holders,files}.parquet`` (the published tables of ``kota run``), plus
-   ``tables/extra/`` (more subsystem rules, ``python -m kota.stages.extra_rule``);
+   ``tables/extra/`` (more subsystem rules, ``python -m kota.stages.extra_rule``, and the rows
+   of a unit filter, ``python -m kota.stages.unit_filter``);
 2. ``measure/<attribution>/<identity>/<affiliation>/`` (the measure step of ``kota run``);
 3. ``sweep/measure/<attribution>/<identity>/<affiliation>/`` (the expert-rule sweep);
 4. ``<identity>+<affiliation>/`` (older single runs).
@@ -24,6 +25,18 @@ The expert-rule sweep comes from ``sweep/metrics.parquet``, the heat tree from
 ``tables/tree-*.parquet``, the organization tables from ``orgs/<affiliation>/``, the history
 views from ``history-views/{ages,activity,trailers}/<affiliation>/`` and the patch flow from
 ``patchflow/`` (when they exist).
+
+Unit filters: rows of ``tables/extra/`` with ``unit_filter`` other than ``all`` (``code``) go to
+the same subsystem, kernel and firm-unit tables under the key ``<attribution>|<identity>|
+<affiliation>|<rule>#<filter>``, aligned to the names of the rule; every other part of the bundle
+uses the ``all`` rows. The type mix of each subsystem (``type_mix``, units of ``FULL_ATTRIBUTION``
+per file type, ``tables/filetypes.parquet``) is in the bundle too.
+
+Page size (at most ``MAX_BYTES``): the page leaves out the attributions of ``SKIP_ATTRIBUTIONS``
+(``git-blame-lines-plain``; ``--skip-attribution none`` keeps them). A release to compare with
+(``--compare``, or a ``--release`` after the first) has firm units of ``FULL_ATTRIBUTION`` (all
+files) only, no organization or MAINTAINERS section tables and, without ``--compare-history``,
+no history views.
 
     python -m kota.site.build --release v7.3 --compare v7.2 --out ~/Projects/kota-work/site/kota-explorer-v7.3.html
 """
@@ -82,6 +95,8 @@ FULL_ATTRIBUTION = "cregit-tokens"
 SELF_REVIEW = ("Reviewed-by", "Acked-by")
 MAX_SVG = 2 * 1024 * 1024
 PATCHFLOW_ROWS = 20_000
+ALL_UNITS = "all"
+SKIP_ATTRIBUTIONS = ("git-blame-lines-plain",)
 
 
 class BuildError(RuntimeError):
@@ -207,6 +222,14 @@ def person_ids(con) -> set[str]:
         "SELECT DISTINCT holder FROM h WHERE layer = 'person'").fetchall() if r[0]}
 
 
+def _all_units(con, src: str) -> str:
+    """``src`` (a ``read_parquet`` call) without the rows of a unit filter."""
+    cols = {r[0] for r in con.execute(f"DESCRIBE SELECT * FROM {src}").fetchall()}
+    if "unit_filter" not in cols:
+        return f"(SELECT * FROM {src})"
+    return f"(SELECT * FROM {src} WHERE coalesce(unit_filter, {_lit(ALL_UNITS)}) = {_lit(ALL_UNITS)})"
+
+
 def _has(con, view: str) -> bool:
     try:
         con.execute(f"SELECT 1 FROM {view} LIMIT 1")
@@ -226,9 +249,9 @@ def subsystem_names(con) -> dict[str, list[str]]:
     return out
 
 
-def subsystem_tables(con, names: dict[str, list[str]]) -> tuple[dict, dict]:
+def subsystem_tables(con, names: dict[str, list[str]], suffix: str = "") -> tuple[dict, dict]:
     """Per combination and rule: the columns of ``SUB_COLS`` aligned to ``names[rule]`` and the
-    kernel-wide ``(all)`` row."""
+    kernel-wide ``(all)`` row. ``suffix`` ends every key (``#code`` for a unit filter)."""
     keys = ", ".join(f"p.{k}" for k in KEYS)
     join = " AND ".join(f"p.{k} = f.{k}" for k in (*KEYS, "subsystem_rule", "subsystem"))
     rows = _rows(con, f"""
@@ -273,9 +296,11 @@ def subsystem_tables(con, names: dict[str, list[str]]) -> tuple[dict, dict]:
         ps = pseudo.get(k, {})
         for name in sorted(NON_FIRMS):
             r["x_" + name.replace("-", "_")] = ps.get(name, 0.0) if cr else None
-        key = _key(r["attribution"], r["identity"], r["affiliation"], r["rule"])
+        key = _key(r["attribution"], r["identity"], r["affiliation"], r["rule"]) + suffix
         if r["name"] == KERNEL:
             kernel[key] = {c: _num(r.get(c), 6) for c in cols}
+            continue
+        if r["name"] not in index.get(r["rule"], {}):
             continue
         n = len(names[r["rule"]])
         t = out.setdefault(key, {c: [None] * n for c in cols})
@@ -285,12 +310,15 @@ def subsystem_tables(con, names: dict[str, list[str]]) -> tuple[dict, dict]:
     return out, kernel
 
 
-def firm_units(con, names: dict[str, list[str]]) -> tuple[list[str], dict]:
+def firm_units(con, names: dict[str, list[str]], ids: dict[str, int] | None = None,
+               suffix: str = "", full_only: bool = False) -> tuple[list[str], dict]:
     """Per combination and rule, aligned to ``names[rule]``: ``[firm, units, firm, units, ...]``
     for every firm with units (largest first), firms as indices into the returned id list.
     Pseudo holders are left out; their shares are the ``x_*`` columns of the subsystem table.
     The ``-parent`` affiliations have this table for ``FULL_ATTRIBUTION`` only (page size). The
-    firm top-k and Lorenz curves come from this table in the page."""
+    firm top-k and Lorenz curves come from this table in the page. ``ids`` extends an earlier
+    firm id list; ``suffix`` ends every key; ``full_only`` keeps ``FULL_ATTRIBUTION`` alone (the
+    unit-filter rows, for the page size)."""
     if not _has(con, "h"):
         return [], {}
     rows = con.execute(f"""
@@ -298,14 +326,15 @@ def firm_units(con, names: dict[str, list[str]]) -> tuple[list[str], dict]:
         WHERE layer = 'firm' AND share_firm IS NOT NULL AND units > 0
               AND subsystem <> {_lit(KERNEL)}
               AND (affiliation NOT LIKE '%-parent' OR attribution = {_lit(FULL_ATTRIBUTION)})
+              {f"AND attribution = {_lit(FULL_ATTRIBUTION)}" if full_only else ""}
         ORDER BY {', '.join(KEYS)}, subsystem_rule, subsystem, units DESC, holder""").fetchall()
     index = {rule: {n: i for i, n in enumerate(ns)} for rule, ns in names.items()}
-    ids: dict[str, int] = {}
+    ids = {} if ids is None else ids
     out: dict[str, list] = {}
     for a, i, f, rule, sub, holder, units in rows:
         if sub not in index.get(rule, {}):
             continue
-        key = _key(a, i, f, rule)
+        key = _key(a, i, f, rule) + suffix
         lst = out.get(key)
         if lst is None:
             lst = out[key] = [[] for _ in names[rule]]
@@ -319,7 +348,7 @@ def overlap(con, sources: dict) -> dict:
     if not sources["files"]:
         return {}
     rows = con.execute(f"""
-        WITH f AS (SELECT * FROM read_parquet({_paths(sources['files'])}, union_by_name = true)),
+        WITH f AS (SELECT * FROM {_all_units(con, f"read_parquet({_paths(sources['files'])}, union_by_name = true)")}),
         one AS (SELECT min(attribution) AS a FROM f),
         pick AS (SELECT f.* FROM f, one WHERE f.attribution = one.a
                  AND f.affiliation = (SELECT min(affiliation) FROM f WHERE attribution = one.a))
@@ -331,6 +360,67 @@ def overlap(con, sources: dict) -> dict:
     return {rule: {"attribution": a, "files": int(n or 0), "multi_files": int(m or 0),
                    "multi_units_share": _num(s or 0.0), "no_subsystem_files": int(z or 0)}
             for rule, a, n, m, s, z in rows}
+
+
+def unit_filter_tables(con, names: dict[str, list[str]], ids: dict[str, int], subs: dict, kernel: dict,
+                       firms: dict, firm_rows: bool = True) -> list[str]:
+    """Add the subsystem, kernel and firm-unit tables of every unit filter of ``m_src`` to
+    ``subs``, ``kernel`` and ``firms`` (keys end in ``#<filter>``); return the filters. The views
+    ``mdef`` and ``h`` are the ``all`` rows again afterwards."""
+    if "unit_filter" not in _columns(con, "m_src"):
+        return []
+    filters = [r[0] for r in con.execute(
+        f"SELECT DISTINCT unit_filter FROM m_src WHERE unit_filter <> {_lit(ALL_UNITS)} ORDER BY 1").fetchall()]
+    has_h = _has(con, "h_src") and "unit_filter" in _columns(con, "h_src")
+    default = _default_filter(_columns(con, "m_src"))
+    try:
+        for f in filters:
+            con.execute(f"CREATE OR REPLACE VIEW mdef AS SELECT * FROM m_src WHERE unit_filter = {_lit(f)} AND {default}")
+            if has_h:
+                con.execute(f"CREATE OR REPLACE VIEW h AS SELECT * FROM h_src WHERE unit_filter = {_lit(f)}")
+            s, k = subsystem_tables(con, names, "#" + f)
+            subs.update(s)
+            kernel.update(k)
+            if has_h and firm_rows:
+                firms.update(firm_units(con, names, ids, "#" + f, full_only=True)[1])
+    finally:
+        con.execute(f"CREATE OR REPLACE VIEW mdef AS SELECT * FROM m WHERE {_default_filter(_columns(con, 'm'))}")
+        if has_h:
+            con.execute(f"CREATE OR REPLACE VIEW h AS SELECT * FROM {_all_units(con, 'h_src')}")
+    return filters
+
+
+def type_mix(con, run: Path, sources: dict, names: dict[str, list[str]]) -> dict | None:
+    """Per rule, aligned to ``names[rule]``: ``[type, units, type, units, ...]`` (largest first,
+    types as indices into ``types``) of the ``FULL_ATTRIBUTION`` units of each subsystem."""
+    ft = run / "tables" / "filetypes.parquet"
+    if not ft.is_file() or not sources["files"]:
+        return None
+    src = _all_units(con, f"read_parquet({_paths(sources['files'])}, union_by_name = true)")
+    rows = con.execute(f"""
+        WITH f AS (SELECT * FROM {src} WHERE attribution = {_lit(FULL_ATTRIBUTION)}),
+        one AS (SELECT DISTINCT subsystem_rule, path, subsystems, units FROM f
+                WHERE affiliation = (SELECT min(affiliation) FROM f)),
+        s AS (SELECT subsystem_rule, unnest(subsystems) AS subsystem, path, units FROM one)
+        SELECT s.subsystem_rule, s.subsystem, t.filetype, sum(s.units)::BIGINT AS units
+        FROM s JOIN read_parquet({_lit(ft)}) t USING (path)
+        GROUP BY ALL ORDER BY 1, 2, 4 DESC, 3""").fetchall()
+    if not rows:
+        return None
+    from kota.filetypes import TYPES
+
+    types = list(TYPES)
+    index = {rule: {n: i for i, n in enumerate(ns)} for rule, ns in names.items()}
+    mix: dict[str, list] = {}
+    for rule, sub, t, units in rows:
+        i = index.get(rule, {}).get(sub)
+        if i is None or not units:
+            continue
+        if t not in types:
+            types.append(t)
+        lst = mix.setdefault(rule, [[] for _ in names[rule]])
+        lst[i].extend([types.index(t), int(units)])
+    return {"mix": mix, "types": types, "source": _rel(ft, run)}
 
 
 def curves(con, floor: int, names: dict[str, list[str]], lite: bool = False) -> tuple[dict, dict]:
@@ -455,7 +545,8 @@ def release_commit(run: Path, mirror: Path | None) -> str | None:
 def community_map(con, run: Path, sources: dict, commit: str | None, mirror: Path | None) -> dict:
     """maintainers-list community -> maintainers-section sections, weighted by units."""
     if sources["files"]:
-        con.execute(f"CREATE OR REPLACE VIEW ff AS SELECT * FROM read_parquet({_paths(sources['files'])}, union_by_name=true)")
+        src = _all_units(con, f"read_parquet({_paths(sources['files'])}, union_by_name=true)")
+        con.execute(f"CREATE OR REPLACE VIEW ff AS SELECT * FROM {src}")
         rows = con.execute("""
             WITH f AS (SELECT DISTINCT attribution, subsystem_rule, path, subsystems, units FROM ff
                        WHERE subsystem_rule IN ('maintainers-list', 'maintainers-section')),
@@ -824,18 +915,26 @@ def firm_labels(con, run: Path, ids: list[str]) -> dict[str, str]:
 
 
 def build_release(tag: str, roots: list[Path], memory_limit: str, floor: int,
-                  mirror: Path | None, lite: bool = False) -> tuple[dict, dict, set[str]]:
+                  mirror: Path | None, lite: bool = False,
+                  skip: tuple[str, ...] = SKIP_ATTRIBUTIONS) -> tuple[dict, dict, set[str]]:
     """One release of the bundle, its history views and its person ids. ``lite`` (a release
-    to compare with): person curves of ``FULL_ATTRIBUTION`` only."""
+    to compare with): person curves and firm units of ``FULL_ATTRIBUTION`` (all files) only, and
+    no organization or MAINTAINERS section tables (page size). ``skip``: attributions left out
+    of the measures of the page."""
     run = find_run(tag, roots)
     sources = measure_sources(run)
     log.info("%s: %s (%d metrics files)", tag, sources["source"], len(sources["metrics"]))
     con = connect(memory_limit)
     try:
-        con.execute(f"CREATE VIEW m AS SELECT * FROM read_parquet({_paths(sources['metrics'])}, union_by_name=true)")
+        keep = f"attribution NOT IN ({', '.join(_lit(a) for a in skip)})" if skip else "TRUE"
+        con.execute(f"CREATE VIEW m_src AS SELECT * FROM read_parquet({_paths(sources['metrics'])}, union_by_name=true) "
+                    f"WHERE {keep}")
+        con.execute(f"CREATE VIEW m AS SELECT * FROM {_all_units(con, 'm_src')}")
         con.execute(f"CREATE VIEW mdef AS SELECT * FROM m WHERE {_default_filter(_columns(con, 'm'))}")
         if sources["holders"]:
-            con.execute(f"CREATE VIEW h AS SELECT * FROM read_parquet({_paths(sources['holders'])}, union_by_name=true)")
+            con.execute(f"CREATE VIEW h_src AS SELECT * FROM read_parquet({_paths(sources['holders'])}, union_by_name=true) "
+                        f"WHERE {keep}")
+            con.execute(f"CREATE VIEW h AS SELECT * FROM {_all_units(con, 'h_src')}")
         sweep = run / "sweep" / "metrics.parquet"
         if sweep.is_file():
             con.execute(f"CREATE VIEW sw AS SELECT * FROM read_parquet({_lit(sweep)})")
@@ -853,15 +952,19 @@ def build_release(tag: str, roots: list[Path], memory_limit: str, floor: int,
         log.info("%s: subsystem tables", tag)
         subs, kernel = subsystem_tables(con, names)
         log.info("%s: firm units, top-k curves", tag)
-        firm_list, firms = firm_units(con, names)
+        fid_map: dict[str, int] = {}
+        firm_list, firms = firm_units(con, names, fid_map, full_only=lite)
+        filtered = unit_filter_tables(con, names, fid_map, subs, kernel, firms, firm_rows=not lite)
+        firm_list = list(fid_map)
+        mix = type_mix(con, run, sources, names)
         pcurves, _ = curves(con, floor, names, lite)
         log.info("%s: expert sweep, tree, community map, organizations, sections", tag)
         sweep_data, kernel_sweep = expert_sweep(con, names)
         tree, tree_src = tree_tables(con, run)
         commit = release_commit(run, mirror)
         cmap = community_map(con, run, sources, commit, mirror)
-        orgs = org_tables(con, run)
-        secs = section_table(con, run)
+        orgs = None if lite else org_tables(con, run)
+        secs = None if lite else section_table(con, run)
         over = overlap(con, sources)
         log.info("%s: history views, patch flow", tag)
         fids = {f: i for i, f in enumerate(firm_list)}
@@ -875,13 +978,15 @@ def build_release(tag: str, roots: list[Path], memory_limit: str, floor: int,
     meta["sources"].update({"sweep": sweep_src, "tree": tree_src, "community_map": cmap["source"],
                             "orgs": orgs["sources"] if orgs else None,
                             "sections": secs["source"] if secs else None,
-                            "history": hist_src, "patchflow": flow["source"] if flow else None})
+                            "history": hist_src, "patchflow": flow["source"] if flow else None,
+                            "unit_filters": filtered, "type_mix": mix["source"] if mix else None})
     release = {"tag": tag, "meta": meta, "combos": combos, "rules": rules, "curve_floor": floor,
                "names": names, "subsystems": subs, "kernel": kernel, "overlap": over,
                "firm_ids": firm_list, "firm_labels": labels, "firm_units": firms,
                "person_curves": pcurves, "lite": lite, "expert_sweep": sweep_data,
                "expert_kernel": kernel_sweep, "tree": tree, "community_map": cmap["map"], "orgs": orgs,
-               "sections": secs, "patchflow": flow,
+               "sections": secs, "patchflow": flow, "unit_filters": filtered,
+               "type_mix": mix["mix"] if mix else None, "filetypes": mix["types"] if mix else None,
                "history_views": {k: sorted(hist[k]) for k in ("ages", "activity", "trailers", "self_review")}}
     return release, hist, ids
 
@@ -896,13 +1001,16 @@ def kota_commit() -> str | None:
 
 def make_bundle(tags: list[str], roots: list[Path], *, memory_limit: str = "1.5GB",
                 floor: int = CURVE_FLOOR, mirror: Path | None = None,
-                limitations: Path | None = None) -> tuple[dict, dict, set[str]]:
-    """The main bundle, the history bundle of each release (by tag) and the person ids."""
+                limitations: Path | None = None, compare_history: bool = False,
+                skip: tuple[str, ...] = SKIP_ATTRIBUTIONS) -> tuple[dict, dict, set[str]]:
+    """The main bundle, the history bundle of each release (by tag) and the person ids. The
+    releases after the first get a history bundle only with ``compare_history`` (page size)."""
     releases, history, ids = [], {}, set()
     for n, tag in enumerate(tags):
-        rel, hist, rel_ids = build_release(tag, roots, memory_limit, floor, mirror, lite=n > 0)
+        rel, hist, rel_ids = build_release(tag, roots, memory_limit, floor, mirror, lite=n > 0, skip=skip)
         releases.append(rel)
-        history[tag] = {"schema": SCHEMA, "tag": tag, **hist}
+        if n == 0 or compare_history:
+            history[tag] = {"schema": SCHEMA, "tag": tag, **hist}
         ids |= rel_ids
     bundle = {"schema": SCHEMA, "built": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
               "builder": {"kota_version": __version__, "kota_commit": kota_commit()},
@@ -982,6 +1090,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--limitations", type=Path, help="a LIMITATIONS.md to read the numbered limits from")
     ap.add_argument("--min-mem-gb", type=float, default=MIN_MEM_GB)
     ap.add_argument("--max-mb", type=float, default=MAX_BYTES / 1024 / 1024, help="largest page size")
+    ap.add_argument("--skip-attribution", action="append",
+                    help=f"attribution to leave out of the page (default: {', '.join(SKIP_ATTRIBUTIONS)}; "
+                         "'none' keeps every attribution)")
+    ap.add_argument("--compare-history", action="store_true",
+                    help="embed the history views of the releases after the first too (larger page)")
     ap.add_argument("--noindex", action="store_true",
                     help='add <meta name="robots" content="noindex, nofollow"> to the page')
     args = ap.parse_args(argv)
@@ -991,7 +1104,9 @@ def main(argv: list[str] | None = None) -> int:
     try:
         info = build(tags, args.out, args.runs_root, memory_limit=args.memory_limit,
                      floor=args.curve_floor, mirror=args.mirror, limitations=args.limitations,
-                     noindex=args.noindex, max_bytes=int(args.max_mb * 1024 * 1024))
+                     noindex=args.noindex, max_bytes=int(args.max_mb * 1024 * 1024),
+                     compare_history=args.compare_history,
+                     skip=tuple(a for a in (args.skip_attribution or SKIP_ATTRIBUTIONS) if a != "none"))
     except BuildError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1

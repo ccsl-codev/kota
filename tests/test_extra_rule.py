@@ -27,3 +27,21 @@ def test_merge_unions_every_part(tmp_path):
                             "GROUP BY 1 ORDER BY 1").fetchall()
     assert rules == [("adaptive-dir-25k-1m", 4), ("adaptive-dir-50k-2m", 5)]
     assert not list((tmp_path / "tables" / "extra").glob(".*.tmp"))
+
+
+def test_merge_names_the_unit_filter(tmp_path):
+    _part(tmp_path, "adaptive-dir-50k-2m", "cregit-tokens", "orgdb-4.9", 2)
+    extra_rule.merge(tmp_path, "adaptive-dir-50k-2m", "256MB")
+    out = tmp_path / "tables" / "extra" / "metrics.parquet"
+    with duckdb.connect() as con:
+        assert con.execute(f"SELECT DISTINCT unit_filter FROM '{out}'").fetchall() == [("all",)]
+    d = tmp_path / "measure-extra" / "unit-filter-code" / "cregit-tokens" / "cregit-unify" / "orgdb-4.9"
+    d.mkdir(parents=True)
+    for t in extra_rule.TABLES:
+        with duckdb.connect() as con:
+            con.execute(f"COPY (SELECT 'maintainers-section' AS subsystem_rule, 'code' AS unit_filter, range AS units "
+                        f"FROM range(3)) TO '{d / (t + '.parquet')}' (FORMAT parquet)")
+    extra_rule.merge(tmp_path, "unit-filter-code", "256MB")
+    with duckdb.connect() as con:
+        got = con.execute(f"SELECT subsystem_rule, unit_filter, count(*) FROM '{out}' GROUP BY ALL ORDER BY ALL").fetchall()
+    assert got == [("adaptive-dir-50k-2m", "all", 2), ("maintainers-section", "code", 3)]

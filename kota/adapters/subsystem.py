@@ -453,15 +453,66 @@ class AdaptiveDirAdapter:
         return dict(out)
 
 
+NO_RECENT_PATCH = "(no recent patch)"
+PATCHFLOW_TREE_LEVELS = ("top", "leaf")
+
+
+class PatchflowTreeAdapter:
+    """One subsystem per maintainer git tree (``kota.stages.patchflow_tree``).
+
+    ``trees`` maps each file that a patch of the window touched to its tree. A file not in
+    ``trees`` goes to the tree that most files of its folder have (ties: the tree id), else to
+    ``NO_RECENT_PATCH``. ``path`` reads the ``source = 'patch'`` rows of this rule from a
+    ``file_trees.parquet`` instead. The name is ``patchflow-tree-<level>-<years>y``.
+    """
+
+    def __init__(self, trees: Mapping[str, str] | None = None, *, path: str | os.PathLike | None = None,
+                 level: str = "top", years: int = 2):
+        if level not in PATCHFLOW_TREE_LEVELS:
+            raise ValueError(f"level must be one of {PATCHFLOW_TREE_LEVELS}, not {level!r}")
+        self.name = f"patchflow-tree-{level}-{years}y"
+        self.level, self.years = level, years
+        if trees is None:
+            if path is None:
+                raise ValueError(f"{self.name} needs trees or the path of file_trees.parquet")
+            import duckdb
+
+            rows = duckdb.connect().execute(
+                "SELECT path, tree FROM read_parquet(?) WHERE rule = ? AND source = 'patch'",
+                [str(path), self.name]).fetchall()
+            if not rows:
+                raise ValueError(f"{path} has no rows for {self.name}")
+            trees = dict(rows)
+        self._trees = dict(trees)
+        votes: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
+        for f, t in self._trees.items():
+            votes[os.path.dirname(f)][t] += 1
+        self._folder = {d: min(c.items(), key=lambda kv: (-kv[1], kv[0]))[0] for d, c in votes.items()}
+
+    def source(self, path: str) -> str:
+        """``patch``, ``folder`` or ``none``: how ``path`` got its tree."""
+        if path in self._trees:
+            return "patch"
+        return "folder" if os.path.dirname(path) in self._folder else "none"
+
+    def subsystems(self, path: str) -> list[str]:
+        t = self._trees.get(path)
+        if t is None:
+            t = self._folder.get(os.path.dirname(path), NO_RECENT_PATCH)
+        return [t]
+
+
 ADAPTERS = {
     MaintainersListAdapter.name: MaintainersListAdapter,
     MaintainersSectionAdapter.name: MaintainersSectionAdapter,
     "top-dir": TopDirAdapter,
     PiloneMeirelles2026Adapter.name: PiloneMeirelles2026Adapter,
     "adaptive-dir": AdaptiveDirAdapter,
+    "patchflow-tree": PatchflowTreeAdapter,
 }
 
 _ADAPTIVE_NAME = re.compile(r"adaptive-dir-(\d+[km]?)-(\d+[km]?)(?:-hard(\d+[km]?))?(-nomnt)?")
+_PATCHFLOW_TREE_NAME = re.compile(r"patchflow-tree-(top|leaf)-(\d+)y")
 
 
 def _name_kwargs(name: str, kwargs: dict, values: dict) -> None:
@@ -472,7 +523,9 @@ def _name_kwargs(name: str, kwargs: dict, values: dict) -> None:
 
 def make_subsystem_adapter(name: str, **kwargs):
     """Build an adapter by name; ``top-dir-N`` is ``top-dir`` with ``depth=N``, and
-    ``adaptive-dir-<min>-<max>[-hard<N>][-nomnt]`` is ``adaptive-dir`` with those settings."""
+    ``adaptive-dir-<min>-<max>[-hard<N>][-nomnt]`` is ``adaptive-dir`` with those settings, and
+    ``patchflow-tree-<top|leaf>-<N>y`` is ``patchflow-tree`` with that level and window (it needs
+    ``trees`` or ``path``)."""
     m = re.fullmatch(r"top-dir-(\d+)", name)
     if m:
         _name_kwargs(name, kwargs, {"depth": int(m.group(1))})
@@ -488,6 +541,10 @@ def make_subsystem_adapter(name: str, **kwargs):
             values["hard_max_units"] = parse_units(hard)
         _name_kwargs(name, kwargs, values)
         name = "adaptive-dir"
+    m = _PATCHFLOW_TREE_NAME.fullmatch(name)
+    if m:
+        _name_kwargs(name, kwargs, {"level": m.group(1), "years": int(m.group(2))})
+        name = "patchflow-tree"
     try:
         cls = ADAPTERS[name]
     except KeyError:

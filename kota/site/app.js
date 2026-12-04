@@ -67,11 +67,13 @@
     'maintainers-list': 'MAINTAINERS lists (communities)',
     'top-dir-2': 'folders, 2 levels',
     'pilone-meirelles-2026': 'Pilone and Meirelles 2026',
+    'patchflow-tree-top-2y': 'maintainer trees, pulled by Linus (2 years)',
+    'patchflow-tree-leaf-2y': 'maintainer trees, applying tree (2 years)',
   };
   const ruleShort = (r) => RULE_LABEL[r] || (r.startsWith('adaptive-dir') ? 'adaptive folders' : r);
   const ruleLabel = (r) => `${ruleShort(r)} (${r})`;
   const FOLDER_RULE = (r) => r === 'top-dir-2' || r.startsWith('adaptive-dir');
-  const RULE_ORDER = (r) => ['maintainers-section', 'adaptive-dir', 'maintainers-list', 'top-dir-2', 'pilone-meirelles-2026']
+  const RULE_ORDER = (r) => ['maintainers-section', 'adaptive-dir', 'patchflow-tree-top', 'patchflow-tree-leaf', 'maintainers-list', 'top-dir-2', 'pilone-meirelles-2026']
     .findIndex((p) => r.startsWith(p));
   const ATTR_LABEL = {
     'cregit-tokens': 'tokens (cregit-tokens)',
@@ -117,9 +119,15 @@
   const R = () => relOf(S.rel) || B.releases[0];
   const meta = () => R().meta;
   const comboKey = () => [S.attr, S.ident, S.aff].join('|');
-  const subKey = (rule = S.rule) => [S.attr, S.ident, S.aff, rule].join('|');
+  const baseKey = (rule = S.rule) => [S.attr, S.ident, S.aff, rule].join('|');
+  // With a unit filter (S.ft, e.g. code), the keys of the filtered rows end in '#<filter>'; where
+  // those rows do not exist, the page keeps the rows of all files.
+  const ftOn = (rel = R(), rule = S.rule) => S.ft !== 'all' && !!rel.subsystems[baseKey(rule) + '#' + S.ft];
+  const subKey = (rule = S.rule, rel = R()) => baseKey(rule) + (ftOn(rel, rule) ? '#' + S.ft : '');
+  const FT_LABEL = { all: 'all files', code: 'code files only' };
+  const ftLabel = (f) => FT_LABEL[f] || f;
   const defaultExp = () => `${meta().default_expert.rule} ${meta().default_expert.tau}`;
-  const sweepFor = (rel = R(), rule = S.rule) => rel.expert_sweep[subKey(rule)] || null;
+  const sweepFor = (rel = R(), rule = S.rule) => (ftOn(rel, rule) ? null : rel.expert_sweep[baseKey(rule)]) || null;
   const expOptions = () => { const s = sweepFor(); return s ? s.experts : [defaultExp()]; };
   const ADAPT = (name) => (B.text.adapters[name] || (name.startsWith('adaptive-dir') ? B.text.adapters['adaptive-dir'] : null) || name);
   const namesOf = (rel = R(), rule = S.rule) => rel.names[rule] || [];
@@ -127,9 +135,9 @@
   const firmLabel = (rel, id) => (rel.firm_labels && rel.firm_labels[id]) || id;
 
   function rowsOf(rel = R(), rule = S.rule, exp = S.exp) {
-    const key = `rows#${rel.tag}#${subKey(rule)}#${exp}`;
+    const key = `rows#${rel.tag}#${subKey(rule, rel)}#${exp}`;
     if (cache.has(key)) return cache.get(key);
-    const t = rel.subsystems[subKey(rule)];
+    const t = rel.subsystems[subKey(rule, rel)];
     const names = namesOf(rel, rule);
     const out = [];
     if (t) {
@@ -152,7 +160,7 @@
   }
   const rows = () => rowsOf();
   function kernelOf(rel = R(), rule = S.rule) {
-    const k = rel.kernel[subKey(rule)];
+    const k = rel.kernel[subKey(rule, rel)];
     if (!k) return null;
     const r = Object.assign({ name: '(all)' }, k);
     const sw = sweepFor(rel, rule);
@@ -168,11 +176,11 @@
   }
   const kernelRow = () => kernelOf();
   const rowByName = (name, rel = R(), rule = S.rule) => rowsOf(rel, rule).find((r) => r.name === name) || null;
-  const firmsOf = (i, rel = R()) => ((rel.firm_units[subKey()] || [])[i]) || [];
-  const hasFirmUnits = (rel = R()) => !!rel.firm_units[subKey()];
+  const firmsOf = (i, rel = R()) => ((rel.firm_units[subKey(S.rule, rel)] || [])[i]) || [];
+  const hasFirmUnits = (rel = R()) => !!rel.firm_units[subKey(S.rule, rel)];
   // Person curves come from the bundle; firm curves from the firm units of the subsystem.
   function curveOf(layer, i, rel = R()) {
-    if (layer === 'person') return ((rel.person_curves[[S.attr, S.ident, S.rule].join('|')] || {})[i === -1 ? 'all' : String(i)]) || null;
+    if (layer === 'person') return ftOn(rel) ? null : ((rel.person_curves[[S.attr, S.ident, S.rule].join('|')] || {})[i === -1 ? 'all' : String(i)]) || null;
     const a = i >= 0 ? firmsOf(i, rel) : [];
     if (!a.length) return null;
     const n = a.length / 2;
@@ -304,7 +312,7 @@
   const DEFAULTS = {
     view: 'overview', rel: '', attr: '', ident: '', aff: '', rule: '', exp: '', sel: '', q: '', min: '0',
     sort: 'units', dir: 'desc', sub: '', xs: 'linear', meas: 'hhi', root: '/', lv: '2', col: 'firm', tiles: '60',
-    base: 'firm', zoom: '10', org: '', om: 'commits', layer: 'person', lim: '', open: '', tr: 'Reviewed-by',
+    base: 'firm', zoom: '10', org: '', om: 'commits', layer: 'person', lim: '', open: '', tr: 'Reviewed-by', ft: 'all',
   };
   const ALWAYS = ['view', 'rel', 'attr', 'ident', 'aff', 'rule'];
   const pick = (v, allowed, ...pref) => {
@@ -314,7 +322,7 @@
   };
   const SORT_KEYS = ['name', 'units', 'files', 'p_holders', 'f_holders', 'p_tf', 'f_tf', 'ratio', 'log2_ratio', 'reversed',
     'pony', 'f_ef', 'coverage', 'p_hhi', 'f_hhi', 'f_eff', 'f_cr1', 'top_firm'];
-  const rulesOf = (rel = R()) => rel.rules.filter((r) => rel.subsystems[subKey(r)]).sort((a, b) => RULE_ORDER(a) - RULE_ORDER(b) || a.localeCompare(b));
+  const rulesOf = (rel = R()) => rel.rules.filter((r) => rel.subsystems[subKey(r, rel)]).sort((a, b) => RULE_ORDER(a) - RULE_ORDER(b) || a.localeCompare(b));
 
   function validate() {
     S.view = pick(S.view, VIEWS.map((v) => v.id));
@@ -323,6 +331,7 @@
     S.attr = pick(S.attr, uniq(combos.map((c) => c.attribution)), 'cregit-tokens');
     S.ident = pick(S.ident, uniq(combos.filter((c) => c.attribution === S.attr).map((c) => c.identity)), 'cregit-unify');
     S.aff = pick(S.aff, uniq(combos.filter((c) => c.attribution === S.attr && c.identity === S.ident).map((c) => c.affiliation)), 'orgdb-4.9');
+    S.ft = pick(S.ft, ['all'].concat(R().unit_filters || []));
     S.rule = pick(S.rule, rulesOf(), 'maintainers-section');
     S.exp = pick(S.exp, expOptions(), defaultExp());
     if (!/^([ix]:[0-9.\-]*)?$/.test(S.sel || '')) S.sel = '';
@@ -378,7 +387,7 @@
     const rel = relOf(next.rel) || R();
     const newNames = rel.names[next.rule] || [];
     const keys = [next.attr, next.ident, next.aff, next.rule].join('|');
-    const t = rel.subsystems[keys];
+    const t = (next.ft !== 'all' && rel.subsystems[keys + '#' + next.ft]) || rel.subsystems[keys];
     const all = new Set();
     if (t) newNames.forEach((n, i) => { if (isNum(t.units[i])) all.add(i); });
     const inc2 = new Set([...all].filter((i) => keepNames.has(newNames[i])));
@@ -446,6 +455,7 @@
       `Persons: ${ADAPT(S.ident)}. Firms: ${ADAPT(S.aff)}.`,
     ];
     if (!o.noRule) out.push(`Subsystems: ${S.rule}: ${ADAPT(S.rule)}.`);
+    out.push(ftOn() ? `Files: ${ftLabel(S.ft)} (unit filter ${S.ft}: the files of that type of kota/filetypes.py; no person curves and no expert-rule sweep for these rows).` : 'Files: all files.');
     if (!o.noSel) out.push(selSentence());
     if (!o.noExpert) {
       out.push(`Experts: ${expLabel(S.exp)}. The truck factor breaks ties by units (more units first), then by holder id (tie rule: ${(m.tie_break || []).join(', ')}).`);
@@ -523,7 +533,12 @@
       idents.length > 1 ? selectCtl('Identity', 'ident', idents.map((a) => [a, a])) : null,
       selectCtl('Affiliation', 'aff', uniq(combos.filter((c) => c.attribution === S.attr && c.identity === S.ident).map((c) => c.affiliation)).map((a) => [a, a])),
       selectCtl('Subsystem rule', 'rule', rulesOf().map((r) => [r, ruleLabel(r)])),
+      (R().unit_filters || []).length ? selectCtl('File types', 'ft', ['all'].concat(R().unit_filters).map((f) => [f, ftLabel(f)]),
+        { title: 'Code files only: the measures of the .c, .rs and assembly files (kota/filetypes.py), where the run has them.' }) : null,
       selectCtl('Expert rule', 'exp', expOptions().map((e) => [e, expLabel(e)]), { title: 'The expert rule changes the truck factors only.' })));
+    if (S.ft !== 'all' && !ftOn()) {
+      box.append(el('p', { class: 'small muted' }, `No ${ftLabel(S.ft)} rows for ${S.attr}, ${S.aff} and ${S.rule} in ${R().tag}: the page shows all files.`));
+    }
     box.append(subsetPanel());
   }
   function subsetPanel() {
@@ -983,6 +998,23 @@
         { label: 'ratio · log2 ratio · reversed', p: `${fNum(r.ratio)} · ${fNum(r.log2_ratio)} · ${r.reversed ? 'yes' : 'no'}`, f: '', note: 'person-TF / firm-TF' }]));
   }
 
+  function typeMixBlock(r, rel = R()) {
+    const m = rel.type_mix && rel.type_mix[S.rule];
+    const a = (m && m[r.i]) || [];
+    const box = el('div', { class: 'typemix' }, el('h3', { text: 'File types (share of the cregit-tokens units, all files)' }));
+    if (!a.length) { box.append(el('p', { class: 'caption', text: 'No type mix for this subsystem: it has no tokenized file in this release.' })); return box; }
+    let tot = 0;
+    for (let j = 1; j < a.length; j += 2) tot += a[j];
+    const mix = [];
+    for (let j = 0; j < a.length; j += 2) mix.push({ type: rel.filetypes[a[j]], units: a[j + 1], share: a[j + 1] / (tot || 1) });
+    box.append(table([{ key: 'type', label: 'file type' }, { key: 'units', label: 'tokens', num: true, fmt: fInt },
+      { key: 'share', label: 'share of the tokens', num: true, fmt: (x) => fPct(x, 1) },
+      { key: 'bar', label: '', cell: (x) => el('span', { class: 'bar', style: `width:${Math.round(x.share * 160)}px` }) }], mix),
+    el('p', { class: 'caption', text: 'Each file has one type from the path rules of kota/filetypes.py (the approach follows gitdm\'s FileTypeMap; no gitdm rule data is used). cregit tokenizes C, headers and some other sources only, so most documentation and build files have no tokens. ' +
+      (ftOn() ? 'The measures of this page use the code files only.' : 'The measures of this page use all files.') }));
+    return box;
+  }
+
   function pickSub() {
     const inc = incRows();
     if (S.sub && rowByName(S.sub)) return rowByName(S.sub);
@@ -1020,6 +1052,7 @@
       tile(fInt(r.p_tf), 'person-TF'), tile(fInt(r.f_tf), 'firm-TF'), tile(fNum(r.ratio, 2), 'ratio'), tile(fNum(r.log2_ratio, 2), 'log2 ratio'),
       tile(r.reversed ? 'yes' : 'no', 'reversed'), tile(fInt(r.pony), 'Pony Factor'), tile(fInt(r.f_ef), 'Elephant Factor (firms)'),
       tile(fPct(r.coverage), 'firm coverage')));
+    root.append(typeMixBlock(r));
     const mp = maintPanel(r.name, S.rule, true);
     if (mp) root.append(mp);
     else if (S.rule === 'maintainers-section' || S.rule === 'maintainers-list') root.append(el('p', { class: 'caption', text: 'No MAINTAINERS entry for this name in this file.' }));
@@ -1144,7 +1177,7 @@
   function histKeys(h, view) { return h && h[view] ? Object.keys(h[view]) : []; }
   function historySection(box, h, r) {
     box.replaceChildren();
-    if (!h) { box.append(placeholder('No history views in this file', `The history views of ${R().tag} are not in this file. The stages kota.stages.ages, kota.stages.activity and kota.stages.trailers write them to runs/${R().tag}/history-views/.`)); return; }
+    if (!h) { box.append(placeholder('No history views in this file', `The history views of ${R().tag} are not in this file. The page holds them for the first release only, unless it is built with --compare-history; the stages kota.stages.ages, kota.stages.activity and kota.stages.trailers write them to runs/${R().tag}/history-views/.`)); return; }
     const tagYear = +((h.stats && h.stats.activity && h.stats.activity.tag_time) || (meta().published || '9999')).slice(0, 4) || 9999;
     // ages
     box.append(el('h3', { text: 'Age slices: who holds the code written in each period' }));
@@ -1264,7 +1297,7 @@
       const row = rowsOf(rel, S.rule, expOk ? S.exp : `${rel.meta.default_expert.rule} ${rel.meta.default_expert.tau}`).find((x) => x.name === r.name) || null;
       let top = null;
       if (row) {
-        const a = (rel.firm_units[subKey()] || [])[row.i] || [];
+        const a = (rel.firm_units[subKey(S.rule, rel)] || [])[row.i] || [];
         let t = 0;
         for (let j = 1; j < a.length; j += 2) t += a[j];
         if (a.length) top = `${firmName(rel, a[0])} (${fPct(a[1] / (t || 1), 0)})`;

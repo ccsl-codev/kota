@@ -130,8 +130,7 @@ def repo(tmp_path_factory):
     return r
 
 
-@pytest.fixture(scope="module")
-def flow(repo, tmp_path_factory):
+def _flow(repo, tmp_path_factory, **kw):
     git_dir = repo.path / ".git"
     commits = read_commits(git_dir, "v1", "v2")
     merges = read_merges(git_dir, [s for s, c in commits.items() if len(c.parents) > 1])
@@ -140,8 +139,24 @@ def flow(repo, tmp_path_factory):
     res = patch_flow(release="v2", commits=commits, merges=merges, to_sha=to, identity=Ident(),
                      affiliations=[Aff()], sections=TopDir(), adaptive=None,
                      code_holders={("fake-firms", "drivers/a"): {"a-corp": 10.0, "other": 5.0}},
-                     out_dir=out)
+                     out_dir=out, **kw)
     return res, out, commits, merges
+
+
+@pytest.fixture(scope="module")
+def flow(repo, tmp_path_factory):
+    return _flow(repo, tmp_path_factory)
+
+
+@pytest.fixture(scope="module")
+def flow_korg(repo, tmp_path_factory):
+    return _flow(repo, tmp_path_factory, korg_reassign=True)
+
+
+def _trees(out):
+    rel = duckdb.sql(f"SELECT * FROM '{out}/trees.parquet'")
+    cols = [d[0] for d in rel.description]
+    return {r["tree_id"]: r for r in (dict(zip(cols, v)) for v in rel.fetchall())}
 
 
 def test_treeplot_patterns():
@@ -203,18 +218,31 @@ def test_trees_table(flow):
     assert (c["level"], c["parent_tree_id"], c["patches"], c["tree_signed"]) == (2, "$KORG/alice/a:a-fixes", 1, False)
     assert (a["owner"], a["owner_firm"], a["puller"], a["puller_firm"]) == ("p-alice", "a-corp", "p-linus", "lf")
     assert (a["same_firm_patches"], a["same_firm_base"]) == (1, 3)
-    assert (b["same_firm_patches"], b["same_firm_base"]) == (1, 2)
-    assert (b["owner"], b["owner_firm"], b["owner_firm_email"]) == ("p-bob", "b-corp", "lf-korg")  # kernel.org relay
+    assert (b["same_firm_patches"], b["same_firm_base"]) == (0, 2)
+    assert (b["owner"], b["owner_firm"], b["owner_firm_email"]) == ("p-bob", "lf-korg", "lf-korg")  # the orgdb firm
     assert c["same_firm_share"] == 1.0
     assert (a["authors"], a["author_firms"], a["files"], a["sections"]) == (3, 3, 3, 2)
     assert (b["author_firms"], b["author_top_firm"], b["author_top_firm_share"]) == (1, "b-corp", 1.0)
-    assert res["kernel"]["fake-firms"]["same_firm_share_rows"] == pytest.approx(3 / 6)
     k = res["kernel"]["fake-firms"]
-    assert (k["applied_firm"]["same_firm_share"], k["applied_firm"]["same_firm_base"]) == (pytest.approx(3 / 5), 5)
-    assert (k["top_firm"]["same_firm_share"], k["top_firm"]["same_firm_base"]) == (pytest.approx(2 / 5), 5)
+    assert (k["korg_reassign"], k["owners_relay_email"], k["owners_relay_resolved"]) == (False, 1, None)
+    assert k["same_firm_share_rows"] == pytest.approx(2 / 6)
+    assert (k["applied_firm"]["same_firm_share"], k["applied_firm"]["same_firm_base"]) == (pytest.approx(2 / 5), 5)
+    assert (k["top_firm"]["same_firm_share"], k["top_firm"]["same_firm_base"]) == (pytest.approx(1 / 5), 5)
     assert res["rows"]["merges"] == 3
     n_tp = duckdb.sql(f"SELECT count(*), count(*) FILTER (direct) FROM '{out}/tree_patches.parquet'").fetchall()[0]
     assert n_tp == (7 + 3 + 1 + 2, 2 + 2 + 1 + 2)
+
+
+def test_korg_reassign_option(flow_korg):
+    res, out, _, _ = flow_korg
+    b = _trees(out)["example.org/bob/b:b-next"]
+    assert (b["owner"], b["owner_firm"], b["owner_firm_email"]) == ("p-bob", "b-corp", "lf-korg")  # kernel.org relay
+    assert (b["same_firm_patches"], b["same_firm_base"]) == (1, 2)
+    k = res["kernel"]["fake-firms"]
+    assert (k["korg_reassign"], k["owners_relay_email"], k["owners_relay_resolved"]) == (True, 1, 1)
+    assert k["same_firm_share_rows"] == pytest.approx(3 / 6)
+    assert (k["applied_firm"]["same_firm_share"], k["applied_firm"]["same_firm_base"]) == (pytest.approx(3 / 5), 5)
+    assert (k["top_firm"]["same_firm_share"], k["top_firm"]["same_firm_base"]) == (pytest.approx(2 / 5), 5)
 
 
 def test_no_names_or_emails_in_tables(flow):
