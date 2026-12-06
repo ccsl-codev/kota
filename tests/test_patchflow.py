@@ -30,9 +30,9 @@ ALICE = ("Alice A", "alice@a-corp.test")
 DAN = ("Dan D", "dan@a-corp.test")
 ERIN = ("Erin E", "erin@other.test")
 CAROL = ("Carol C", "carol@c-corp.test")
-BOB = ("Bob B", "bob@b-corp.test")
-BOB_KORG = ("Bob B", "bob@kernel.org")
-TOM = ("Tom T", "tom@gmail.com")
+BOB = ("Bob B", "kota-test-bob@b-corp.test")
+BOB_KORG = ("Bob B", "kota-test-bob@kernel.org")
+TOM = ("Tom T", "kota-test-tom@gmail.com")
 KIM = ("Kim K", "kim@lf.test")
 FIRMS = {"a-corp.test": "a-corp", "other.test": "other", "c-corp.test": "c-corp", "b-corp.test": "b-corp",
          "lf.test": "lf", "gmail.com": FREE_PROVIDER, "kernel.org": "lf-korg"}
@@ -220,7 +220,7 @@ def test_trees_table(flow):
     assert (a["owner"], a["owner_firm"], a["puller"], a["puller_firm"]) == ("p-alice", "a-corp", "p-linus", "lf")
     assert (a["same_firm_patches"], a["same_firm_base"]) == (1, 3)
     assert (b["same_firm_patches"], b["same_firm_base"]) == (0, 2)
-    assert (b["owner"], b["owner_firm"], b["owner_firm_email"]) == ("p-bob", "lf-korg", "lf-korg")  # the orgdb firm
+    assert (b["owner"], b["owner_firm"], b["owner_firm_email"]) == ("p-kota-test-bob", "lf-korg", "lf-korg")  # the orgdb firm
     assert c["same_firm_share"] == 1.0
     assert (a["authors"], a["author_firms"], a["files"], a["sections"]) == (3, 3, 3, 2)
     assert (b["author_firms"], b["author_top_firm"], b["author_top_firm_share"]) == (1, "b-corp", 1.0)
@@ -241,7 +241,7 @@ def test_trees_table(flow):
 def test_korg_reassign_option(flow_korg):
     res, out, _, _ = flow_korg
     b = _trees(out)["example.org/bob/b:b-next"]
-    assert (b["owner"], b["owner_firm"], b["owner_firm_email"]) == ("p-bob", "b-corp", "lf-korg")  # kernel.org relay
+    assert (b["owner"], b["owner_firm"], b["owner_firm_email"]) == ("p-kota-test-bob", "b-corp", "lf-korg")  # kernel.org relay
     assert (b["same_firm_patches"], b["same_firm_base"]) == (1, 2)
     k = res["kernel"]["fake-firms"]
     assert (k["korg_reassign"], k["owners_relay_email"], k["owners_relay_resolved"]) == (True, 1, 1)
