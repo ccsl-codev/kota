@@ -19,8 +19,6 @@ ADAPTERS = {
     "dataset-firm": "firms as the cregit dataset gives them (dataset-firm)",
     "maintainers-list": "a subsystem is a mailing list (L:) of MAINTAINERS; this is a community",
     "maintainers-section": "a subsystem is a section of MAINTAINERS (a title with F: or N: lines)",
-    "top-dir-2": "a subsystem is a folder two levels below the root (for example drivers/net)",
-    "pilone-meirelles-2026": "the subsystems of Pilone and Meirelles (ICSME 2026)",
     "adaptive-dir": "a subsystem is a folder, split from the root down until each part holds at most "
                     "the upper size; the small parts of a split folder form <folder>/(other); a folder "
                     "that one MAINTAINERS section covers exactly stays whole up to 4 times the upper "

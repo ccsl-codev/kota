@@ -67,15 +67,13 @@
   const RULE_LABEL = {
     'maintainers-section': 'MAINTAINERS sections',
     'maintainers-list': 'MAINTAINERS lists (communities)',
-    'top-dir-2': 'folders, 2 levels',
-    'pilone-meirelles-2026': 'Pilone and Meirelles 2026',
     'patchflow-tree-top-2y': 'maintainer trees, pulled by Linus (2 years)',
     'patchflow-tree-leaf-2y': 'maintainer trees, applying tree (2 years)',
   };
   const ruleShort = (r) => RULE_LABEL[r] || (r.startsWith('adaptive-dir') ? 'adaptive folders' : r);
   const ruleLabel = (r) => `${ruleShort(r)} (${r})`;
-  const FOLDER_RULE = (r) => r === 'top-dir-2' || r.startsWith('adaptive-dir');
-  const RULE_ORDER = (r) => ['maintainers-section', 'adaptive-dir', 'patchflow-tree-top', 'patchflow-tree-leaf', 'maintainers-list', 'top-dir-2', 'pilone-meirelles-2026']
+  const FOLDER_RULE = (r) => r.startsWith('adaptive-dir');
+  const RULE_ORDER = (r) => ['maintainers-section', 'adaptive-dir', 'patchflow-tree-top', 'patchflow-tree-leaf', 'maintainers-list']
     .findIndex((p) => r.startsWith(p));
   const ATTR_LABEL = {
     'cregit-tokens': 'tokens (cregit-tokens)',
@@ -109,8 +107,8 @@
     { id: 'measures', title: 'Measures', group: 'Selection' },
     { id: 'heat-tree', title: 'Heat tree', group: 'Selection' },
     { id: 'orgs', title: 'Organizations', group: 'Selection' },
-    { id: 'patchflow', title: 'Patch flow', group: 'Selection' },
     { id: 'expert', title: 'Expert rule', group: 'Selection' },
+    { id: 'patchflow', title: 'Patch flow', group: 'Release' },
     { id: 'method', title: 'Method', group: 'Reference' },
     { id: 'limits', title: 'Limitations', group: 'Reference' },
     { id: 'glossary', title: 'Glossary', group: 'Reference' },
@@ -351,6 +349,7 @@
     view: 'overview', rel: '', attr: '', ident: '', aff: '', rule: '', exp: '', sel: '', q: '', min: '0',
     sort: 'units', dir: 'desc', sub: '', xs: 'linear', meas: 'hhi', root: '/', lv: '2', col: 'firm', tiles: '60',
     base: 'firm', zoom: '10', org: '', om: 'commits', layer: 'person', lim: '', open: '', tr: 'Reviewed-by', ft: 'all',
+    tree: '', pfc: '',
   };
   const ALWAYS = ['view', 'rel', 'attr', 'ident', 'aff', 'rule'];
   const pick = (v, allowed, ...pref) => {
@@ -394,6 +393,8 @@
     S.lim = /^\d{1,3}$/.test(S.lim) ? S.lim : '';
     S.open = S.open === '1' ? '1' : '';
     S.tr = /^[A-Za-z-]{1,30}$/.test(S.tr) ? S.tr : 'Reviewed-by';
+    S.tree = /^[\w$.:\/@+~,\-]{1,200}$/.test(S.tree || '') ? S.tree : '';
+    S.pfc = /^(n|\d{1,4}(\.\d{1,4}){0,600})$/.test(S.pfc || '') ? S.pfc : '';
   }
   function readHash() {
     let p;
@@ -412,7 +413,8 @@
     }
     return p.toString();
   }
-  const linkTo = (over) => '#' + makeHash(over);
+  // A link to another page or subsystem starts the patch flow diagram from its default state.
+  const linkTo = (over) => '#' + makeHash(Object.assign(over && ('view' in over || 'sub' in over) ? { tree: '', pfc: '' } : {}, over));
   // A change of release, rule, attribution or affiliation keeps the included subsystems by name.
   function carrySelection(over) {
     const moves = ['rel', 'rule', 'attr', 'ident', 'aff'].some((k) => k in over && over[k] !== S[k]);
@@ -683,6 +685,7 @@
     root.append(el('h1', { text: 'Overview' }),
       el('p', { class: 'lede' }, `The included subsystems of ${ruleLabel(S.rule)} at ${R().tag}: their measures, person-TF against firm-TF, and the distribution of the log2 ratio.`));
     root.append(selectionTiles(a, k));
+    root.append(overviewFlow());
     if (a.ranked.length) {
       const top = a.ranked.slice(0, 10).map(([f, u], j) => ({ firm: firmName(R(), f), share: u / a.firmUnits, all: u / (a.units || 1), rank: j + 1 }));
       const c = chartBox();
@@ -951,7 +954,7 @@
   function foldersOf(name, rule = S.rule) {
     const T = treeIndex();
     if (!T) return { nodes: [], note: 'This file has no tree table for this attribution and affiliation.' };
-    if (FOLDER_RULE(rule) || rule === 'pilone-meirelles-2026') {
+    if (FOLDER_RULE(rule)) {
       const base = name.endsWith('/(other)') ? name.slice(0, -8) : name;
       if (base === '(root)') return { nodes: [], note: 'The subsystem holds files of the root folder only; the tree has no node for it.' };
       if (T.by.has(base)) return { nodes: [T.by.get(base)], note: name.endsWith('/(other)') ? `The subsystem is the small folders and files of ${base} that are not subsystems of their own; the treemap shows all of ${base}.` : '' };
@@ -1205,7 +1208,7 @@
     historyOf(R().tag).then((h) => { if (token === renderToken) historySection(hbox, h, r); })
       .catch((e) => { console.error(e); hbox.replaceChildren(el('p', { class: 'error', text: 'The history views did not load: ' + e.message })); });
     // patch flow
-    root.append(el('h2', { id: 'sec-flow', text: "Trees that carried this subsystem's patches" }), flowSection(r));
+    root.append(el('h2', { id: 'sec-flow', text: "Trees that carried this subsystem's patches" }), subsystemFlow(r), flowSection(r));
     // comparison
     root.append(el('h2', { id: 'sec-compare', text: 'Releases compared' }), compareSection(r));
     root.append(notes({
@@ -1482,7 +1485,7 @@
       read: [
         'The area of a tile is its units. The colour is the PF class of Pilone et al. (ICSME 2026, Section III): Hoarded (PF 1), Transitioning (PF 2), Team (PF 3 to 5), Community (PF more than 5). The background colour means that the folder has no firm units. The second label line is person PF → firm PF.',
         'With two levels, each framed group is a folder one level below the root, and its tiles are the folders under it. The view shows only the largest tiles (the slider), so the areas add up to the shown units only.',
-        'Under a folder rule (top-dir-2, adaptive-dir), the tiles of folders that hold no included subsystem are pale. Under the other rules the selection does not change this view.',
+        'Under a folder rule (adaptive-dir), the tiles of folders that hold no included subsystem are pale. Under the other rules the selection does not change this view.',
         ex ? `Example: ${ex.node} has ${fInt(ex.units)} units; ${fInt(ex.person_pf)} persons and ${fInt(ex.firm_pf)} firms hold half of them.` : '',
       ],
       computed: computedCommon({ noRule: true, noExpert: true, noSource: true, noSel: true }).concat([
@@ -1627,46 +1630,7 @@
   };
 
   // ---- patch flow ----
-  V.patchflow = (root) => {
-    root.append(el('h1', { text: 'Patch flow' }),
-      el('p', { class: 'lede', text: 'The trees that carry patches into the mainline: which trees merge into which, and how many patches each one carries.' }));
-    const pf = R().patchflow;
-    if (!pf) {
-      root.append(placeholder('No patch flow data in this file', [`This build has no patch flow for ${R().tag}. The builder reads runs/${R().tag}/patchflow/ (the tables trees, tree_patches and authority, a diagram in SVG and a JSON file of nodes and edges) at the next build.`,
-        'When the data is in the file, this page shows the diagram and the tables, and the subsystem page shows the trees that carried the patches of the subsystem.']));
-      root.append(notes({ shows: 'The flow of patches from the subsystem trees into the mainline.', read: 'This page has no data in this build.', computed: computedCommon({ noRule: true, noExpert: true, noSource: true, noSel: true }), limits: [] }));
-      return;
-    }
-    if (pf.svg) {
-      const holder = el('div', { class: 'flow-svg', role: 'img', 'aria-label': 'Patch flow diagram' });
-      const doc = new DOMParser().parseFromString(pf.svg, 'image/svg+xml');
-      const svg = doc.documentElement;
-      if (svg && svg.nodeName.toLowerCase() === 'svg') {
-        svg.querySelectorAll('script, foreignObject').forEach((n) => n.remove());
-        holder.append(document.importNode(svg, true));
-      }
-      root.append(el('h2', { text: 'Diagram' }), holder, el('p', { class: 'caption', text: `Source: ${pf.svg_source}.` }));
-    }
-    if (pf.graph) {
-      const n = (pf.graph.nodes || []).length, e = (pf.graph.edges || []).length;
-      root.append(el('p', { class: 'small', text: `Graph: ${fInt(n)} nodes and ${fInt(e)} edges (${pf.graph_source}).` }));
-    }
-    for (const [name, t] of Object.entries(pf.tables || {})) {
-      const cols = Object.keys(t);
-      const n = cols.length ? t[cols[0]].length : 0;
-      const list = [];
-      for (let j = 0; j < Math.min(n, 100); j++) { const o = {}; for (const c of cols) o[c] = t[c][j]; list.push(o); }
-      root.append(el('h2', { text: `Table ${name}` }),
-        table(cols.map((c) => ({ key: c, label: c.replace(/_/g, ' '), num: typeof t[c][0] === 'number', fmt: flowCell })), list),
-        el('p', { class: 'caption', text: `${fInt(Math.min(n, 100))} of ${fInt(n)} rows.` }));
-    }
-    root.append(notes({
-      shows: 'The patch flow of the release: the trees (repositories) that carry patches into the mainline and the merges between them.',
-      read: 'Each table is one table of the patch flow stage. The subsystem page shows the rows of a subsystem.',
-      computed: computedCommon({ noRule: true, noExpert: true, noSource: true, noSel: true }).concat([`Source: ${pf.source}.`]),
-      limits: [],
-    }));
-  };
+  V.patchflow = (root) => patchflowPage(root);
 
   // ---- expert rule ----
   V.expert = (root) => {
@@ -1779,12 +1743,7 @@
       para(['KOTA takes the source files that are alive at the release tag. An attribution adapter cuts each file into units (tokens or lines) and gives each unit to one commit. An identity adapter maps the author of each commit to a person. An affiliation adapter maps the e-mail address of the author to an organization.',
         'The person layer has persons as holders. The firm layer has organizations as holders. Four pseudo ids of the firm layer are not firms: independent, free-provider, pre-git-import and unknown. The firm measures leave them out. Firm coverage = units of firms / all units of the subsystem.',
         'A subsystem rule maps each file to zero, one or more subsystems. A file in two subsystems counts in both. Each rule also has the row (all), the whole kernel.']),
-      el('h2', { text: 'Subsystem rules' }),
-      el('ul', null, rulesOf().map((r) => {
-        const o = (R().overlap || {})[r];
-        return el('li', null, el('code', null, r), ': ', ADAPT(r), '.', o ? ` At ${R().tag}: ${fInt(namesOf(R(), r).length)} subsystems; ${fInt(o.multi_files)} of ${fInt(o.files)} files are in more than one subsystem${o.no_subsystem_files ? `; ${fInt(o.no_subsystem_files)} files are in none` : ''}.` : '');
-      })),
-      para(['The rule adaptive-dir-50k-2m starts at the root folder and splits a folder into its subfolders and its own files while the folder holds more than 2 M units (cregit-tokens). The parts below 50 k units of a split folder join into one subsystem “<folder>/(other)”. A folder that one MAINTAINERS section covers exactly stays one subsystem up to 8 M units. The folders come from the token units, so the subsystems are the same for every attribution.']),
+      methodRules(),
       el('h2', { text: 'The selection' }),
       para(['The selection at the top of each page sets the release, the attribution, the affiliation, the subsystem rule, the expert rule and the included subsystems. Every page uses only the included subsystems. The page address holds the selection, so a link opens the same view.',
         'Numbers of the selection that are sums: the units, the files and the firm units of the included subsystems, and the units of each firm. From the units of each firm the page computes the firm shares of the selection, the firm HHI, the effective number of firms (1/HHI), CR1, CR4, CR10 and the Elephant Factor of the selection. Under a rule where a file can be in more than one subsystem, a sum counts the file once for each subsystem.',
@@ -1807,7 +1766,7 @@
       para(['Age slices (kota.stages.ages): the surviving units of the tag, split by the author time of each unit into the last year, 1-2 years, 2-5 years, 5-10 years and more than 10 years before the commit date of the tag. Each slice has the measures of its own units. This file holds the age slices of cregit-tokens.',
         'Activity (kota.stages.activity): git log --no-merges up to the tag; a commit counts in a subsystem when it changes one of its files. The page shows the commits per year and the active persons and firms per year.',
         'Trailers (kota.stages.trailers): the footer lines of the commit messages (Signed-off-by, Reviewed-by, Acked-by, Tested-by, Reported-by, Suggested-by, Co-developed-by). The self-review share is the share of the Reviewed-by and Acked-by trailers, among those where reviewer and author both map to a firm and are not the same person, where the firm of the reviewer is the firm of the author.',
-        'The history views exist for the rules maintainers-section, maintainers-list and top-dir-2.']),
+        'The history views exist for the rules maintainers-section and maintainers-list.']),
       el('h2', { text: 'Releases compared' }),
       para('The subsystem page puts the measures of each release of this file side by side: same subsystem name, rule, attribution and affiliation. A subsystem that is not in a release shows “not in this release”.'),
       el('h2', { text: 'Expert rules' }),
@@ -1863,7 +1822,7 @@
       el('ul', null,
         el('li', null, `The selection recomputes sums only. The truck factor, the Pony Factor and the person measures of a selection need file-level data that this file does not hold; the pages show them ${KW}.`),
         el('li', null, 'Under maintainers-section and maintainers-list, one file can be in more than one subsystem, so a sum over subsystems counts such a file more than once.'),
-        el('li', null, 'The age slices in this file are for cregit-tokens only. The history views exist for maintainers-section, maintainers-list and top-dir-2 only.'),
+        el('li', null, 'The age slices in this file are for cregit-tokens only. The history views exist for maintainers-section and maintainers-list only.'),
         el('li', null, 'With a line attribution and orgdb-4.9-parent, this file has no firm units per subsystem (page size).'),
         el('li', null, 'The releases to compare with hold person curves for cregit-tokens only.')));
   };
@@ -1914,6 +1873,8 @@
       el('dl', { class: 'gloss' }, GLOSSARY.map(([t, d]) => [el('dt', { id: 'g-' + t.toLowerCase().replace(/[^a-z0-9]+/g, '-') }, t), el('dd', null, d)])));
   };
 
+/*@@INCLUDES@@*/
+
   // ---------- frame ----------
   function renderNav() {
     const ul = document.getElementById('nav');
@@ -1944,6 +1905,15 @@
       });
       return;
     }
+    if (PF_VIEWS.includes(S.view) && pfPending()) {
+      const token = renderToken;
+      root.append(el('p', { class: 'small muted', text: 'Decoding the patch flow…' }));
+      loadFlows().then(() => { if (token === renderToken) render(); }).catch((e) => {
+        console.error(e);
+        if (token === renderToken) render();
+      });
+      return;
+    }
     try { V[S.view](root); } catch (e) {
       console.error(e);
       root.append(el('p', { class: 'error', text: 'This section did not render: ' + e.message }));
@@ -1962,7 +1932,7 @@
 
   load().then((data) => {
     B = data;
-    window.KOTA = { bundle: B, state: S, history: historyOf, sweeps: loadSweeps, included, selectionAgg };
+    window.KOTA = { bundle: B, state: S, history: historyOf, sweeps: loadSweeps, flows: loadFlows, included, selectionAgg };
     readHash();
     history.replaceState(null, '', '#' + makeHash());
     render();

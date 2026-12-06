@@ -227,7 +227,7 @@ def test_one_release_end_to_end(env):
     assert (run["tag"], run["hash"]) == ("v7.3", commit)
     assert run["kota_commit"] and run["kota_commit"] != "unknown"
     names = {a["name"] for a in json.loads(run["adapters"])}
-    assert names >= {"cregit-tokens", "git-blame-lines-c100", "git-blame-lines-plain", "top-dir-2",
+    assert names >= {"cregit-tokens", "git-blame-lines-c100", "git-blame-lines-plain", "maintainers-section",
                      "maintainers-list", "cregit-unify", "orgdb-4.9-parent"}
     inputs = json.loads(run["inputs"])
     assert inputs["tokens"] and inputs["publish"] and len(inputs) == len(make().steps())
@@ -459,8 +459,8 @@ def test_load_config_rejects_unknown_names(tmp_path, over):
 
 def test_default_config():
     cfg = runner.load_config()
-    assert cfg["subsystem_rules"] == ["maintainers-list", "maintainers-section", "top-dir-2",
-                                      "pilone-meirelles-2026"]
+    assert cfg["subsystem_rules"] == ["maintainers-list", "maintainers-section"]
+    assert not {"top-dir-2", "pilone-meirelles-2026"} & set(cfg["subsystem_rules"])
     assert cfg["identities"] == ["cregit-unify"]
     assert cfg["affiliations"] == ["orgdb-4.9", "orgdb-4.9-parent"]
     assert cfg["tie_break"] == "units"
@@ -520,7 +520,9 @@ def test_cli_rejects_a_bad_config(tmp_path, capsys):
 def pilone_config(env, **over):
     cfg = json.loads(json.dumps(env["config"]))
     cfg.update(attributions=["git-blame-lines-c100", "git-blame-lines-plain"],
-               identities=["cregit-unify", "pilone-alias-2026"], affiliations=["orgdb-4.9"], **over)
+               identities=["cregit-unify", "pilone-alias-2026"], affiliations=["orgdb-4.9"],
+               subsystem_rules=["maintainers-list", "maintainers-section", "top-dir-2", "pilone-meirelles-2026"])
+    cfg.update(over)
     return cfg
 
 

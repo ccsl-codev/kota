@@ -143,6 +143,12 @@ def decode(html: str) -> dict:
     return json.loads(gzip.decompress(base64.b64decode(b64)))
 
 
+def block(html: str, cls: str, tag: str) -> dict:
+    """The decoded lazy block of class ``cls`` (kota-sweep, kota-patchflow) of ``tag``."""
+    b64 = re.search(rf'class="{cls}" data-tag="{re.escape(tag)}">([^<]+)<', html).group(1)
+    return json.loads(gzip.decompress(base64.b64decode(b64)))
+
+
 @pytest.fixture
 def built(tmp_path):
     make_run(tmp_path / "runs")
@@ -286,7 +292,8 @@ def test_history_bundle_and_patchflow(tmp_path):
     rel = decode(html)["releases"][0]
     assert set(ages["i"]) == {-1, rel["names"]["maintainers-list"].index("net")}
     assert [rel["firm_ids"][j] for j in ages["tf"]] == ["acme"] * 4 and sorted(ages["sl"]) == [0, 0, 1, 1]
-    flow = rel["patchflow"]
+    assert rel["patchflow"]["lazy"] is True and "tables" not in rel["patchflow"]
+    flow = block(html, "kota-patchflow", "vt")["patchflow"]
     assert flow["tables"]["trees"]["tree_id"] == ["mainline", "net"]
     assert "puller" not in flow["tables"]["trees"] and flow["dropped"]["trees"] == ["puller"]
     assert "<script" not in flow["svg"] and "onload" not in flow["svg"] and "https://example.test" not in flow["svg"]

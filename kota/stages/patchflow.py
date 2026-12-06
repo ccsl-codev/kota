@@ -83,6 +83,7 @@ HOPS = ("applied", "top")
 TABLES = ("trees", "merges", "tree_patches", "authority")
 RELAY_DOMAINS = frozenset({"kernel.org"})
 HISTORY_YEARS = 3
+AUTHOR_FIRMS = 5
 
 EXT_MERGE = re.compile(r"^ +Merge( (branch|branches|tag|tags) .* of)? ([^ ]+:[^ ]+)( into .*)?$")
 INT_MERGE = re.compile(r"(Merge|Pull) .* into .*$")
@@ -569,6 +570,8 @@ def patch_flow(
                 "author_firms": fc["holders"], "author_firm_patches": fc["kept"], "author_top_firm": fc["top"],
                 "author_top_firm_share": fc["top_share"], "author_firm_hhi": fc["hhi"],
                 "author_firm_effective": fc["effective"], "author_firm_elephant_factor": fc["elephant"],
+                "author_firm_shares": json.dumps([{"firm": f, "patches": v} for f, v in sorted(
+                    firms.items(), key=lambda kv: (-kv[1], str(kv[0])))[:AUTHOR_FIRMS]]),
                 "same_firm_patches": same if same_n else None, "same_firm_base": same_n,
                 "same_firm_share": same / same_n if same_n else None,
                 "files": len(files), "sections": len(secs),

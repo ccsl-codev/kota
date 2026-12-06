@@ -52,8 +52,7 @@ log = logging.getLogger("kota.runner")
 
 DEFAULT_CONFIG: dict = {
     "attributions": [TOKENS, "git-blame-lines-c100", "git-blame-lines-plain"],
-    "subsystem_rules": ["maintainers-list", "maintainers-section", "top-dir-2",
-                        "pilone-meirelles-2026"],
+    "subsystem_rules": ["maintainers-list", "maintainers-section"],
     "identities": ["cregit-unify"],
     "affiliations": ["orgdb-4.9", "orgdb-4.9-parent"],
     "tie_break": "units",

@@ -1,3 +1,4 @@
+import json
 import os
 import subprocess
 
@@ -223,6 +224,10 @@ def test_trees_table(flow):
     assert c["same_firm_share"] == 1.0
     assert (a["authors"], a["author_firms"], a["files"], a["sections"]) == (3, 3, 3, 2)
     assert (b["author_firms"], b["author_top_firm"], b["author_top_firm_share"]) == (1, "b-corp", 1.0)
+    assert json.loads(b["author_firm_shares"]) == [{"firm": "b-corp", "patches": 1}, {"firm": FREE_PROVIDER, "patches": 1}]
+    shares = json.loads(a["author_firm_shares"])
+    assert sum(x["patches"] for x in shares) == a["patches"]
+    assert [x["patches"] for x in shares] == sorted((x["patches"] for x in shares), reverse=True)
     k = res["kernel"]["fake-firms"]
     assert (k["korg_reassign"], k["owners_relay_email"], k["owners_relay_resolved"]) == (False, 1, None)
     assert k["same_firm_share_rows"] == pytest.approx(2 / 6)
