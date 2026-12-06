@@ -401,6 +401,31 @@ def test_expert_rules_give_one_row_each(tmp_path):
     assert firm["tf_ratio"] == tf_ratio(doa_all["truck_factor"], firm["truck_factor"])
 
 
+def test_fallback_is_a_column_of_each_expert_setting(tmp_path):
+    units = write_units(tmp_path / "units.parquet")
+    rules = [("share", 0.5, True), ("share", 0.5, False), ("share", 0.05), ("doa-avelino-2016", None)]
+    out = measure(units, release="v0.1", attribution="test-tokens", subsystems=[TopDirAdapter(1)],
+                  identity=FakeIdentity(), affiliation=FakeAffiliation(), out_dir=tmp_path / "out",
+                  memory_limit="256MB", files=False, expert_rules=rules, history=_history(tmp_path))
+    metrics = read(out["metrics"])
+    cols = list(metrics[0])
+    assert cols[cols.index("tau") + 1] == "fallback"
+    assert {(m["expert_rule"], m["tau"], m["fallback"]) for m in metrics} == {
+        ("share", 0.5, True), ("share", 0.5, False), ("share", 0.05, True), ("doa-avelino-2016", None, None)}
+    by = {(m["subsystem"], m["layer"], m["tau"], m["fallback"]): m for m in metrics if m["expert_rule"] == "share"}
+    for (sub, layer, tau, fallback), m in by.items():
+        paths = {p for p, *_ in UNITS if sub == ALL or p.split("/")[0] == sub
+                 or (sub == "(root)" and "/" not in p)}
+        exclude = NON_FIRMS if layer == "firm" else frozenset()
+        assert m["truck_factor"] == summary(file_holders(layer, paths), tau=tau, exclude=exclude,
+                                            fallback_largest=fallback)["truck_factor"]
+    for bad in ([("share", 0.5, "no")], [("share", 0.5, None)], [("doa-avelino-2016", None, True)]):
+        with pytest.raises(ValueError):
+            measure(units, release="v0.1", attribution="t", subsystems=[TopDirAdapter(1)],
+                    identity=FakeIdentity(), affiliation=FakeAffiliation(), out_dir=tmp_path / "bad",
+                    memory_limit="256MB", expert_rules=bad, history=tmp_path / "none.parquet")
+
+
 def test_doa_needs_history_and_known_rules(tmp_path):
     units = write_units(tmp_path / "units.parquet")
     kw = dict(release="v0.1", attribution="t", subsystems=[TopDirAdapter(1)], identity=FakeIdentity(),

@@ -18,10 +18,13 @@ above person-TF (``tf_ratio`` < 1, ``log2_ratio`` < 0). Deprecated: ``fold_ratio
 repeat ``tf_ratio`` and ``log2_ratio`` with the same values, for readers of older tables; they
 go away in the next version.
 
-Expert rules: every metrics row opens its metrics with ``expert_rule`` and ``tau``.
-``expert_rules`` lists the (rule, τ) pairs to measure; the default is the share rule at
-τ = 0.05 alone. ``doa-avelino-2016`` (τ null) needs the ``history`` table
-(``kota.stages.history``); its experts are the DOA authors of each file, over the same files.
+Expert rules: every metrics row opens its metrics with ``expert_rule``, ``tau`` and
+``fallback``. ``expert_rules`` lists the (rule, τ) or (rule, τ, fallback) settings to measure;
+the default is the share rule at τ = 0.05 alone. ``fallback`` is ``fallback_largest`` of
+``kota.metrics.core`` (a file with no holder at τ gets its largest holder as expert); it is true
+when left out and null for ``doa-avelino-2016``. ``doa-avelino-2016`` (τ null) needs the
+``history`` table (``kota.stages.history``); its experts are the DOA authors of each file, over
+the same files.
 
 Unit filter: ``unit_filter`` = (name, keep) measures only the files whose path ``keep``
 accepts (``kota.filetypes.unit_filter``, e.g. ``code``); every row then has a ``unit_filter``
@@ -57,7 +60,7 @@ KEYS = ("release", "attribution", "identity", "affiliation", "tie_break", "subsy
 _VIEW = "kota_units"
 _BATCH = 200_000
 EXPERT_RULES = ((SHARE_RULE, EXPERT_THRESHOLD),)
-_TYPES = {"expert_rule": "VARCHAR", "tau": "DOUBLE", "pony_factor": "BIGINT", "tf_ratio": "DOUBLE",
+_TYPES = {"expert_rule": "VARCHAR", "tau": "DOUBLE", "fallback": "BOOLEAN", "pony_factor": "BIGINT", "tf_ratio": "DOUBLE",
           "log2_ratio": "DOUBLE", "fold_ratio": "DOUBLE", "gdi": "DOUBLE",
           "major_density": "DOUBLE", "minor_density": "DOUBLE"}
 
@@ -222,7 +225,7 @@ def _write_files(con, keys: dict[str, str], out: Path) -> None:
 
 
 def _row_key(r: dict) -> tuple:
-    return r["subsystem_rule"], r["subsystem"], r["expert_rule"], r["tau"]
+    return r["subsystem_rule"], r["subsystem"], r["expert_rule"], r["tau"], r["fallback"]
 
 
 def _firm_rows(rows: list[dict]) -> None:
@@ -237,13 +240,15 @@ def _firm_rows(rows: list[dict]) -> None:
         r["gdi"] = r["log2_ratio"]
 
 
-def _check_rule(rule: str, tau: float | None) -> tuple[str, float | None]:
-    if rule == SHARE_RULE and isinstance(tau, (int, float)) and 0 < tau <= 1:
-        return rule, float(tau)
-    if rule == DOA_RULE and tau is None:
-        return rule, None
-    raise ValueError(f"expert rule must be ({SHARE_RULE!r}, 0 < tau <= 1) or ({DOA_RULE!r}, None), "
-                     f"not ({rule!r}, {tau!r})")
+def _check_rule(setting: Sequence) -> tuple[str, float | None, bool | None]:
+    rule, tau, *rest = setting
+    if (rule == SHARE_RULE and isinstance(tau, (int, float)) and 0 < tau <= 1
+            and len(rest) <= 1 and all(isinstance(f, bool) for f in rest)):
+        return rule, float(tau), rest[0] if rest else True
+    if rule == DOA_RULE and tau is None and rest in ([], [None]):
+        return rule, None, None
+    raise ValueError(f"expert rule must be ({SHARE_RULE!r}, 0 < tau <= 1[, fallback]) or "
+                     f"({DOA_RULE!r}, None), not {tuple(setting)!r}")
 
 
 def _write_metrics(con, rows: list[dict], out: Path) -> None:
@@ -267,7 +272,7 @@ def measure(
     tie_break: str = "units",
     con: duckdb.DuckDBPyConnection | None = None,
     files: bool = True,
-    expert_rules: Sequence[tuple[str, float | None]] = EXPERT_RULES,
+    expert_rules: Sequence[Sequence] = EXPERT_RULES,
     history: str | os.PathLike | None = None,
     unit_filter: tuple[str, Callable[[str], bool]] | None = None,
 ) -> dict[str, Path]:
@@ -276,15 +281,15 @@ def measure(
     ``units`` is a Parquet path or a DuckDB relation with the columns path, commit,
     author_name, author_email, author_time and count; a relation needs ``con``, the
     connection that made it. ``tie_break`` goes to ``metrics.summary``. ``expert_rules`` are
-    (``share``, τ) or (``doa-avelino-2016``, None) pairs; DOA needs ``history``. ``unit_filter``
+    (``share``, τ[, fallback]) or (``doa-avelino-2016``, None) settings; DOA needs ``history``. ``unit_filter``
     is (name, keep): only the paths that ``keep`` accepts are measured. Returns the paths.
     """
     if tie_break not in TIE_BREAKS:
         raise ValueError(f"tie_break must be one of {TIE_BREAKS}, not {tie_break!r}")
-    expert_rules = [_check_rule(r, t) for r, t in expert_rules]
+    expert_rules = [_check_rule(e) for e in expert_rules]
     if not expert_rules:
         raise ValueError("expert_rules is empty")
-    if any(r == DOA_RULE for r, _ in expert_rules) and history is None:
+    if any(r == DOA_RULE for r, *_ in expert_rules) and history is None:
         raise ValueError(f"{DOA_RULE} needs the history table")
     keys = {"release": release, "attribution": attribution, "identity": identity.name,
             "affiliation": affiliation.name, "tie_break": tie_break}
@@ -308,7 +313,7 @@ def measure(
         if files:
             _write_files(con, keys, paths["files"])
         doa = None
-        if any(r == DOA_RULE for r, _ in expert_rules):
+        if any(r == DOA_RULE for r, *_ in expert_rules):
             from kota.stages.history import doa_experts
 
             doa = doa_experts(history, identity, affiliation, con=con)
@@ -319,10 +324,10 @@ def measure(
             for sub, files in subs.items():
                 for layer, exclude in LAYERS.items():
                     sel = None
-                    for expert_rule, tau in expert_rules:
+                    for expert_rule, tau, fallback in expert_rules:
                         how = ({"experts": doa[layer], "expert_rule": DOA_RULE}
-                               if expert_rule == DOA_RULE else {"tau": tau})
-                        k = (layer, expert_rule, tau) if sub == ALL else None
+                               if expert_rule == DOA_RULE else {"tau": tau, "fallback_largest": fallback})
+                        k = (layer, expert_rule, tau, fallback) if sub == ALL else None
                         if k not in kernel:
                             if sel is None:
                                 sel = {p: fh[layer][p] for p in files if p in fh[layer]}

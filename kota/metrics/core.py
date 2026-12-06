@@ -256,8 +256,9 @@ def summary(
 ) -> dict:
     """All metrics of one subsystem at one layer.
 
-    ``expert_rule`` and ``tau`` open the row: ``share`` and τ, or, with ``experts`` (see
-    ``truck_factor``), the name of that rule, which is then required, and a null τ.
+    ``expert_rule``, ``tau`` and ``fallback`` open the row: ``share``, τ and
+    ``fallback_largest``, or, with ``experts`` (see ``truck_factor``), the name of that rule,
+    which is then required, a null τ and a null fallback.
 
     ``units``/``holders`` equal ``units_kept``/``holders_kept``; ``coverage`` is
     ``units_kept / units_all``. ``elephant_factor`` is the fewest holders with >= 50% of the
@@ -280,6 +281,7 @@ def summary(
     return {
         "expert_rule": SHARE_RULE if experts is None else expert_rule,
         "tau": float(threshold) if experts is None else None,
+        "fallback": bool(fallback_largest) if experts is None else None,
         "files": n_files,
         "units": units_kept,
         "holders": holders_kept,

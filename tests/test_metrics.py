@@ -111,6 +111,15 @@ def test_no_fallback_leaves_file_without_expert():
     assert (s["files"], s["truck_factor"], s["truck_factor_removed"]) == (2, 1, ["p00"])
 
 
+def test_no_fallback_at_majority_tau_changes_the_truck_factor():
+    files = {"a.c": {"p1": 4, "p2": 3, "p3": 3}, "b.c": {"p2": 10}, "c.c": {"p3": 10}}
+    assert file_experts(files, tau=0.5, fallback_largest=False)["a.c"] == set()
+    assert file_experts(files, tau=0.5)["a.c"] == {"p1"}
+    off = summary(files, tau=0.5, fallback_largest=False)["truck_factor"]
+    on = summary(files, tau=0.5, fallback_largest=True)["truck_factor"]
+    assert (off, on) == (1, 2)
+
+
 def test_summary_coverage_on_firm_layer():
     s = summary(FIRM_FILES, exclude=NON_FIRMS)
     assert (s["units_all"], s["units_kept"]) == (1205, 15)
