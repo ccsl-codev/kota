@@ -4,9 +4,6 @@ KOTA (kNowledge Overhaul and Total Authorship) measures code ownership concentra
 subsystem of the Linux kernel, at the person layer (truck factor family) and at the firm layer
 (elephant factor family), for each upstream release.
 
-The design is in ellians-master:
-`2027.1-knowledge-concentration-mapping-and-maintainance/PHASE-1-TOOL-DESIGN.md`.
-
 ## Test
 
 ```sh
