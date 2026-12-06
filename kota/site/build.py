@@ -21,7 +21,8 @@ Sources, per run directory, in this order (the first that exists wins):
 3. ``sweep/measure/<attribution>/<identity>/<affiliation>/`` (the expert-rule sweep);
 4. ``<identity>+<affiliation>/`` (older single runs).
 
-The expert-rule sweep comes from ``sweep/metrics.parquet``, the heat tree from
+The expert-rule sweep comes from ``sweep/metrics.parquet`` (``scripts/sweep.py``; its rows of a
+unit filter go under the keys that end in ``#<filter>``, as below), the heat tree from
 ``tables/tree-*.parquet``, the organization tables from ``orgs/<affiliation>/``, the history
 views from ``history-views/{ages,activity,trailers}/<affiliation>/`` and the patch flow from
 ``patchflow/`` (when they exist).
@@ -33,12 +34,17 @@ uses the ``all`` rows. The type mix of each subsystem (``type_mix``, units of ``
 per file type, ``tables/filetypes.parquet``) is in the bundle too.
 
 Page size (at most ``MAX_BYTES``): the page leaves out the attributions of ``SKIP_ATTRIBUTIONS``
-(``git-blame-lines-plain``; ``--skip-attribution none`` keeps them). A release to compare with
+(``git-blame-lines-plain``; ``--skip-attribution none`` keeps them) and the subsystem rules of
+``SKIP_RULES`` (``top-dir-2``, ``pilone-meirelles-2026``; ``--skip-rule none`` keeps them). With
+``--lazy-sweep`` the expert-rule sweep of each release is a block of its own (``script.kota-sweep``),
+which the page decompresses only when the expert rule is not the default or the Expert rule page
+opens; the main bundle then keeps the expert rules of each key only. A release to compare with
 (``--compare``, or a ``--release`` after the first) has firm units of ``FULL_ATTRIBUTION`` (all
 files) only, no organization or MAINTAINERS section tables and, without ``--compare-history``,
 no history views.
 
     python -m kota.site.build --release v7.3 --compare v7.2 --out ~/Projects/kota-work/site/kota-explorer-v7.3.html
+    python -m kota.site.build --release v7.3 --compare v7.2 --skip-attribution none --lazy-sweep --out ...
 """
 
 from __future__ import annotations
@@ -97,6 +103,7 @@ MAX_SVG = 2 * 1024 * 1024
 PATCHFLOW_ROWS = 20_000
 ALL_UNITS = "all"
 SKIP_ATTRIBUTIONS = ("git-blame-lines-plain",)
+SKIP_RULES = ("top-dir-2", "pilone-meirelles-2026")
 
 
 class BuildError(RuntimeError):
@@ -473,14 +480,15 @@ def expert_sweep(con, names: dict[str, list[str]]) -> tuple[dict, list[dict]]:
     cols = _columns(con, "sw")
     if "expert_rule" not in cols:
         return {}, []
+    uf = f"coalesce(unit_filter, {_lit(ALL_UNITS)})" if "unit_filter" in cols else _lit(ALL_UNITS)
     rows = con.execute(f"""
-        SELECT {', '.join(KEYS)}, subsystem_rule, subsystem, layer, expert_rule, tau, truck_factor
+        SELECT {', '.join(KEYS)}, subsystem_rule, {uf} AS uf, subsystem, layer, expert_rule, tau, truck_factor
         FROM sw ORDER BY ALL""").fetchall()
     by: dict[str, dict] = {}
     rule_of: dict[str, str] = {}
-    for a, i, f, rule, sub, layer, er, tau, tf in rows:
+    for a, i, f, rule, flt, sub, layer, er, tau, tf in rows:
         label = f"{er} {tau:g}" if tau is not None else er
-        key = _key(a, i, f, rule)
+        key = _key(a, i, f, rule) + ("" if flt == ALL_UNITS else f"#{flt}")
         rule_of[key] = rule
         d = by.setdefault(key, {})
         d.setdefault((er, tau if tau is not None else 9.0, label), {}).setdefault(layer, {})[sub] = tf
@@ -495,14 +503,31 @@ def expert_sweep(con, names: dict[str, list[str]]) -> tuple[dict, list[dict]]:
                     "f_tf": [[experts[e].get("firm", {}).get(n) for n in ns] for e in order]}
     kernel = _rows(con, f"""
         WITH k AS (
-          SELECT {', '.join(KEYS)}, expert_rule, tau, layer, truck_factor, files, holders_kept,
-                 row_number() OVER (PARTITION BY {', '.join(KEYS)}, expert_rule, tau, layer
+          SELECT {', '.join(KEYS)}, {uf} AS unit_filter, expert_rule, tau, layer, truck_factor, files, holders_kept,
+                 row_number() OVER (PARTITION BY {', '.join(KEYS)}, {uf}, expert_rule, tau, layer
                                     ORDER BY subsystem_rule) AS rn
           FROM sw WHERE subsystem = {_lit(KERNEL)})
-        SELECT {', '.join(KEYS)}, expert_rule, tau, layer, truck_factor, files, holders_kept
+        SELECT {', '.join(KEYS)}, unit_filter, expert_rule, tau, layer, truck_factor, files, holders_kept
         FROM k WHERE rn = 1
-        ORDER BY {', '.join(KEYS)}, expert_rule <> {_lit(SHARE_RULE)}, tau, layer DESC""")
+        ORDER BY {', '.join(KEYS)}, unit_filter, expert_rule <> {_lit(SHARE_RULE)}, tau, layer DESC""")
     return out, [{k: _num(v) for k, v in r.items()} for r in kernel]
+
+
+def pack_sweep(sweep: dict, subs: dict) -> dict:
+    """The sweep of a lazy block: per key, ``keep`` (the indices into ``experts`` it holds) and
+    ``v``, the person-TF and firm-TF of each kept expert rule, subsystem by subsystem
+    (``[p, f, p, f, ...]`` for the first subsystem, then the next). The default rule is left out
+    where its values are those of the subsystem table of the key (``p_tf``, ``f_tf``)."""
+    default = f"{SHARE_RULE} {EXPERT_THRESHOLD:g}"
+    out = {}
+    for key, v in sweep.items():
+        d = v["experts"].index(default) if default in v["experts"] else -1
+        t = subs.get(key, {})
+        same = d >= 0 and v["p_tf"][d] == t.get("p_tf") and v["f_tf"][d] == t.get("f_tf")
+        keep = [e for e in range(len(v["experts"])) if not (same and e == d)]
+        n = len(v["p_tf"][0]) if v["p_tf"] else 0
+        out[key] = {"keep": keep, "v": [x for i in range(n) for e in keep for x in (v["p_tf"][e][i], v["f_tf"][e][i])]}
+    return out
 
 
 def tree_tables(con, run: Path) -> tuple[dict, list[str]]:
@@ -916,17 +941,22 @@ def firm_labels(con, run: Path, ids: list[str]) -> dict[str, str]:
 
 def build_release(tag: str, roots: list[Path], memory_limit: str, floor: int,
                   mirror: Path | None, lite: bool = False,
-                  skip: tuple[str, ...] = SKIP_ATTRIBUTIONS) -> tuple[dict, dict, set[str]]:
-    """One release of the bundle, its history views and its person ids. ``lite`` (a release
-    to compare with): person curves and firm units of ``FULL_ATTRIBUTION`` (all files) only, and
-    no organization or MAINTAINERS section tables (page size). ``skip``: attributions left out
-    of the measures of the page."""
+                  skip: tuple[str, ...] = SKIP_ATTRIBUTIONS,
+                  skip_rules: tuple[str, ...] = SKIP_RULES,
+                  lazy_sweep: bool = False) -> tuple[dict, dict, set[str], dict | None]:
+    """One release of the bundle, its history views, its person ids and, with ``lazy_sweep``,
+    its expert-rule sweep (the release then keeps the expert rules of each key only). ``lite``
+    (a release to compare with): person curves and firm units of ``FULL_ATTRIBUTION`` (all files)
+    only, and no organization or MAINTAINERS section tables (page size). ``skip``: attributions,
+    ``skip_rules``: subsystem rules left out of the page."""
     run = find_run(tag, roots)
     sources = measure_sources(run)
     log.info("%s: %s (%d metrics files)", tag, sources["source"], len(sources["metrics"]))
     con = connect(memory_limit)
     try:
-        keep = f"attribution NOT IN ({', '.join(_lit(a) for a in skip)})" if skip else "TRUE"
+        keep = " AND ".join([f"attribution NOT IN ({', '.join(_lit(a) for a in skip)})"] * bool(skip)
+                            + [f"subsystem_rule NOT IN ({', '.join(_lit(r) for r in skip_rules)})"] * bool(skip_rules)
+                            ) or "TRUE"
         con.execute(f"CREATE VIEW m_src AS SELECT * FROM read_parquet({_paths(sources['metrics'])}, union_by_name=true) "
                     f"WHERE {keep}")
         con.execute(f"CREATE VIEW m AS SELECT * FROM {_all_units(con, 'm_src')}")
@@ -937,7 +967,7 @@ def build_release(tag: str, roots: list[Path], memory_limit: str, floor: int,
             con.execute(f"CREATE VIEW h AS SELECT * FROM {_all_units(con, 'h_src')}")
         sweep = run / "sweep" / "metrics.parquet"
         if sweep.is_file():
-            con.execute(f"CREATE VIEW sw AS SELECT * FROM read_parquet({_lit(sweep)})")
+            con.execute(f"CREATE VIEW sw AS SELECT * FROM read_parquet({_lit(sweep)}, union_by_name=true) WHERE {keep}")
             sweep_src = _rel(sweep, run)
         elif "expert_rule" in _columns(con, "m") and con.execute(
                 "SELECT count(DISTINCT (expert_rule, tau)) FROM m").fetchone()[0] > 1:
@@ -960,12 +990,13 @@ def build_release(tag: str, roots: list[Path], memory_limit: str, floor: int,
         pcurves, _ = curves(con, floor, names, lite)
         log.info("%s: expert sweep, tree, community map, organizations, sections", tag)
         sweep_data, kernel_sweep = expert_sweep(con, names)
+        sweep_data = {k: v for k, v in sweep_data.items() if k in subs}
         tree, tree_src = tree_tables(con, run)
         commit = release_commit(run, mirror)
         cmap = community_map(con, run, sources, commit, mirror)
         orgs = None if lite else org_tables(con, run)
         secs = None if lite else section_table(con, run)
-        over = overlap(con, sources)
+        over = {r: v for r, v in overlap(con, sources).items() if r in names}
         log.info("%s: history views, patch flow", tag)
         fids = {f: i for i, f in enumerate(firm_list)}
         hist, hist_src = history_views(con, run, names, fids)
@@ -980,15 +1011,20 @@ def build_release(tag: str, roots: list[Path], memory_limit: str, floor: int,
                             "sections": secs["source"] if secs else None,
                             "history": hist_src, "patchflow": flow["source"] if flow else None,
                             "unit_filters": filtered, "type_mix": mix["source"] if mix else None})
+    full_sweep = None
+    if lazy_sweep and sweep_data:
+        full_sweep = {"schema": SCHEMA, "tag": tag, "packed": pack_sweep(sweep_data, subs)}
+        sweep_data = {k: {c: v[c] for c in ("experts", "rule", "tau")} for k, v in sweep_data.items()}
     release = {"tag": tag, "meta": meta, "combos": combos, "rules": rules, "curve_floor": floor,
                "names": names, "subsystems": subs, "kernel": kernel, "overlap": over,
                "firm_ids": firm_list, "firm_labels": labels, "firm_units": firms,
                "person_curves": pcurves, "lite": lite, "expert_sweep": sweep_data,
+               "sweep_lazy": full_sweep is not None,
                "expert_kernel": kernel_sweep, "tree": tree, "community_map": cmap["map"], "orgs": orgs,
                "sections": secs, "patchflow": flow, "unit_filters": filtered,
                "type_mix": mix["mix"] if mix else None, "filetypes": mix["types"] if mix else None,
                "history_views": {k: sorted(hist[k]) for k in ("ages", "activity", "trailers", "self_review")}}
-    return release, hist, ids
+    return release, hist, ids, full_sweep
 
 
 def kota_commit() -> str | None:
@@ -1002,13 +1038,18 @@ def kota_commit() -> str | None:
 def make_bundle(tags: list[str], roots: list[Path], *, memory_limit: str = "1.5GB",
                 floor: int = CURVE_FLOOR, mirror: Path | None = None,
                 limitations: Path | None = None, compare_history: bool = False,
-                skip: tuple[str, ...] = SKIP_ATTRIBUTIONS) -> tuple[dict, dict, set[str]]:
-    """The main bundle, the history bundle of each release (by tag) and the person ids. The
-    releases after the first get a history bundle only with ``compare_history`` (page size)."""
-    releases, history, ids = [], {}, set()
+                skip: tuple[str, ...] = SKIP_ATTRIBUTIONS, skip_rules: tuple[str, ...] = SKIP_RULES,
+                lazy_sweep: bool = False) -> tuple[dict, dict, set[str], dict]:
+    """The main bundle, the history bundle of each release (by tag), the person ids and, with
+    ``lazy_sweep``, the sweep bundle of each release (by tag). The releases after the first get
+    a history bundle only with ``compare_history`` (page size)."""
+    releases, history, ids, sweeps = [], {}, set(), {}
     for n, tag in enumerate(tags):
-        rel, hist, rel_ids = build_release(tag, roots, memory_limit, floor, mirror, lite=n > 0, skip=skip)
+        rel, hist, rel_ids, sw = build_release(tag, roots, memory_limit, floor, mirror, lite=n > 0, skip=skip,
+                                               skip_rules=skip_rules, lazy_sweep=lazy_sweep)
         releases.append(rel)
+        if sw is not None:
+            sweeps[tag] = sw
         if n == 0 or compare_history:
             history[tag] = {"schema": SCHEMA, "tag": tag, **hist}
         ids |= rel_ids
@@ -1017,7 +1058,7 @@ def make_bundle(tags: list[str], roots: list[Path], *, memory_limit: str = "1.5G
               "releases": releases,
               "text": {"limitations": content.limitations(limitations),
                        "adapters": content.ADAPTERS}}
-    return bundle, history, ids
+    return bundle, history, ids, sweeps
 
 
 def encode(bundle: dict) -> tuple[bytes, str]:
@@ -1029,7 +1070,8 @@ def leaked_ids(text: str, ids: set[str]) -> set[str]:
     return {m for m in PERSON_ID.findall(text) if m in ids}
 
 
-def render(b64: str, title: str, noindex: bool = False, history: dict[str, str] | None = None) -> str:
+def render(b64: str, title: str, noindex: bool = False, history: dict[str, str] | None = None,
+           sweeps: dict[str, str] | None = None) -> str:
     template = (HERE / "template.html").read_text()
     template = template.replace("@@HEAD@@", ROBOTS if noindex else "")
     vendor = "\n".join((VENDOR / f).read_text() for f in VENDOR_FILES)
@@ -1038,6 +1080,8 @@ def render(b64: str, title: str, noindex: bool = False, history: dict[str, str] 
         raise BuildError("a vendored file holds '</script'")
     blocks = "\n".join(f'<script type="application/octet-stream" class="kota-history" data-tag="{tag}">{b}</script>'
                        for tag, b in (history or {}).items())
+    blocks += "".join(f'\n<script type="application/octet-stream" class="kota-sweep" data-tag="{tag}">{b}</script>'
+                      for tag, b in (sweeps or {}).items())
     parts = {"@@TITLE@@": title, "@@CSS@@": (HERE / "app.css").read_text(),
              "@@APP@@": (HERE / "app.js").read_text(), "@@BUNDLE@@": b64,
              "@@LICENSES@@": licenses, "@@HISTORY@@": blocks}
@@ -1050,7 +1094,7 @@ def render(b64: str, title: str, noindex: bool = False, history: dict[str, str] 
 def build(tags: list[str], out: Path, roots: list[Path] | None = None, *, noindex: bool = False,
           max_bytes: int = MAX_BYTES, **kw) -> dict:
     roots = roots or default_roots()
-    bundle, history, ids = make_bundle(tags, roots, **kw)
+    bundle, history, ids, sweeps = make_bundle(tags, roots, **kw)
     raw, b64 = encode(bundle)
     leak = leaked_ids(raw.decode(), ids)
     if leak:
@@ -1061,7 +1105,13 @@ def build(tags: list[str], out: Path, roots: list[Path] | None = None, *, noinde
         if leaked_ids(hr.decode(), ids):
             raise BuildError(f"person ids are in the history views of {tag}")
         hist_b64[tag], hist_raw = hb, hist_raw + len(hb)
-    html = render(b64, f"KOTA explorer, {', '.join(tags)}", noindex=noindex, history=hist_b64)
+    sweep_b64 = {}
+    for tag, sw in sweeps.items():
+        sr, sb = encode(sw)
+        if leaked_ids(sr.decode(), ids):
+            raise BuildError(f"person ids are in the sweep of {tag}")
+        sweep_b64[tag] = sb
+    html = render(b64, f"KOTA explorer, {', '.join(tags)}", noindex=noindex, history=hist_b64, sweeps=sweep_b64)
     if leaked_ids(html, ids):
         raise BuildError("a person id is in the page")
     if len(html.encode()) > max_bytes:
@@ -1073,6 +1123,7 @@ def build(tags: list[str], out: Path, roots: list[Path] | None = None, *, noinde
     os.replace(tmp, out)
     return {"out": str(out), "bytes": len(html.encode()), "bundle_json_bytes": len(raw),
             "bundle_b64_bytes": len(b64), "history_b64_bytes": hist_raw,
+            "sweep_b64_bytes": sum(len(b) for b in sweep_b64.values()),
             "person_ids_checked": len(ids)}
 
 
@@ -1093,6 +1144,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--skip-attribution", action="append",
                     help=f"attribution to leave out of the page (default: {', '.join(SKIP_ATTRIBUTIONS)}; "
                          "'none' keeps every attribution)")
+    ap.add_argument("--skip-rule", action="append",
+                    help=f"subsystem rule to leave out of the page (default: {', '.join(SKIP_RULES)}; "
+                         "'none' keeps every rule)")
+    ap.add_argument("--lazy-sweep", action="store_true",
+                    help="put the expert-rule sweep of each release in a block of its own, decoded on demand")
     ap.add_argument("--compare-history", action="store_true",
                     help="embed the history views of the releases after the first too (larger page)")
     ap.add_argument("--noindex", action="store_true",
@@ -1106,7 +1162,9 @@ def main(argv: list[str] | None = None) -> int:
                      floor=args.curve_floor, mirror=args.mirror, limitations=args.limitations,
                      noindex=args.noindex, max_bytes=int(args.max_mb * 1024 * 1024),
                      compare_history=args.compare_history,
-                     skip=tuple(a for a in (args.skip_attribution or SKIP_ATTRIBUTIONS) if a != "none"))
+                     skip=tuple(a for a in (args.skip_attribution or SKIP_ATTRIBUTIONS) if a != "none"),
+                     skip_rules=tuple(r for r in (args.skip_rule or SKIP_RULES) if r != "none"),
+                     lazy_sweep=args.lazy_sweep)
     except BuildError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1

@@ -314,15 +314,24 @@ def measure(
             doa = doa_experts(history, identity, affiliation, con=con)
         fh = _file_holders(con)
         rows = []
+        kernel: dict[tuple, dict] = {}
         for rule, subs in parts.items():
             for sub, files in subs.items():
                 for layer, exclude in LAYERS.items():
-                    sel = {p: fh[layer][p] for p in files if p in fh[layer]}
+                    sel = None
                     for expert_rule, tau in expert_rules:
                         how = ({"experts": doa[layer], "expert_rule": DOA_RULE}
                                if expert_rule == DOA_RULE else {"tau": tau})
-                        rows.append({**keys, "subsystem_rule": rule, "subsystem": sub, "layer": layer,
-                                     **summary(sel, exclude=exclude, tie_break=tie_break, **how)})
+                        k = (layer, expert_rule, tau) if sub == ALL else None
+                        if k not in kernel:
+                            if sel is None:
+                                sel = {p: fh[layer][p] for p in files if p in fh[layer]}
+                            res = summary(sel, exclude=exclude, tie_break=tie_break, **how)
+                            if k is not None:
+                                kernel[k] = res
+                        else:
+                            res = kernel[k]
+                        rows.append({**keys, "subsystem_rule": rule, "subsystem": sub, "layer": layer, **res})
         _firm_rows(rows)
         _write_metrics(con, rows, paths["metrics"])
         for t in ("kota_person", "kota_org", "kota_fh", "kota_part", "kota_metrics"):

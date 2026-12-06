@@ -10,6 +10,8 @@
   const charts = [];
   const cache = new Map();
   const HIST = new Map();
+  const SWB = new Map();
+  const SWD = new Map();
   let tableLimit = 100;
   let renderToken = 0;
 
@@ -127,7 +129,13 @@
   const FT_LABEL = { all: 'all files', code: 'code files only' };
   const ftLabel = (f) => FT_LABEL[f] || f;
   const defaultExp = () => `${meta().default_expert.rule} ${meta().default_expert.tau}`;
-  const sweepFor = (rel = R(), rule = S.rule) => (ftOn(rel, rule) ? null : rel.expert_sweep[baseKey(rule)]) || null;
+  // The sweep of a release is in the main bundle, or (sweep_lazy) in script.kota-sweep: then the
+  // bundle has the expert rules of each key only, and SWD the decoded sweep (loadSweeps).
+  const sweepFor = (rel = R(), rule = S.rule) => {
+    const k = subKey(rule, rel);
+    return ((rel.sweep_lazy && SWD.has(rel.tag) ? SWD.get(rel.tag) : rel.expert_sweep)[k]) || null;
+  };
+  const ftOf = (rel = R(), rule = S.rule) => (ftOn(rel, rule) ? S.ft : 'all');
   const expOptions = () => { const s = sweepFor(); return s ? s.experts : [defaultExp()]; };
   const ADAPT = (name) => (B.text.adapters[name] || (name.startsWith('adaptive-dir') ? B.text.adapters['adaptive-dir'] : null) || name);
   const namesOf = (rel = R(), rule = S.rule) => rel.names[rule] || [];
@@ -143,7 +151,7 @@
     if (t) {
       const cols = Object.keys(t);
       const sw = sweepFor(rel, rule);
-      const ei = sw && exp !== `${rel.meta.default_expert.rule} ${rel.meta.default_expert.tau}` ? sw.experts.indexOf(exp) : -1;
+      const ei = sw && sw.p_tf && exp !== `${rel.meta.default_expert.rule} ${rel.meta.default_expert.tau}` ? sw.experts.indexOf(exp) : -1;
       for (let i = 0; i < names.length; i++) {
         if (!isNum(t.units[i])) continue;
         const r = { i, name: names[i] };
@@ -166,7 +174,7 @@
     const sw = sweepFor(rel, rule);
     if (sw && S.exp !== defaultExp()) {
       const kr = rel.expert_kernel.filter((x) => x.attribution === S.attr && x.identity === S.ident && x.affiliation === S.aff &&
-        `${x.expert_rule}${x.tau != null ? ' ' + x.tau : ''}` === S.exp);
+        (x.unit_filter || 'all') === ftOf(rel, rule) && `${x.expert_rule}${x.tau != null ? ' ' + x.tau : ''}` === S.exp);
       for (const x of kr) { if (x.layer === 'person') r.p_tf = x.truck_factor; else r.f_tf = x.truck_factor; }
     }
     r.ratio = r.f_tf ? r.p_tf / r.f_tf : null;
@@ -294,6 +302,36 @@
       HIST.set(tag, node ? decodeB64(node.textContent) : Promise.resolve(null));
     }
     return HIST.get(tag);
+  }
+  // A packed key holds the TFs of the expert rules of 'keep', subsystem by subsystem; a rule
+  // left out (the default) has the values of the subsystem table of the key.
+  function unpackSweep(rel, packed) {
+    const out = {};
+    for (const [key, { keep, v }] of Object.entries(packed)) {
+      const idx = rel.expert_sweep[key];
+      if (!idx) continue;
+      const t = rel.subsystems[key] || {};
+      const m = keep.length, n = m ? v.length / (2 * m) : 0;
+      const p_tf = idx.experts.map(() => t.p_tf), f_tf = idx.experts.map(() => t.f_tf);
+      keep.forEach((e, j) => {
+        const p = new Array(n), f = new Array(n);
+        for (let i = 0; i < n; i++) { p[i] = v[2 * (i * m + j)]; f[i] = v[2 * (i * m + j) + 1]; }
+        p_tf[e] = p; f_tf[e] = f;
+      });
+      out[key] = Object.assign({}, idx, { p_tf, f_tf });
+    }
+    return out;
+  }
+  const sweepPending = () => B.releases.some((r) => r.sweep_lazy && !SWD.has(r.tag));
+  function loadSweeps() {
+    return Promise.all(B.releases.filter((r) => r.sweep_lazy && !SWD.has(r.tag)).map((r) => {
+      if (!SWB.has(r.tag)) {
+        const node = [...document.querySelectorAll('script.kota-sweep')].find((s) => s.dataset.tag === r.tag);
+        SWB.set(r.tag, (node ? decodeB64(node.textContent) : Promise.resolve(null))
+          .then((d) => { SWD.set(r.tag, unpackSweep(r, (d && d.packed) || {})); cache.clear(); }));
+      }
+      return SWB.get(r.tag);
+    }));
   }
   function histRows(h, view, key, i) {
     const t = h && h[view] && h[view][key];
@@ -535,11 +573,23 @@
       selectCtl('Subsystem rule', 'rule', rulesOf().map((r) => [r, ruleLabel(r)])),
       (R().unit_filters || []).length ? selectCtl('File types', 'ft', ['all'].concat(R().unit_filters).map((f) => [f, ftLabel(f)]),
         { title: 'Code files only: the measures of the .c, .rs and assembly files (kota/filetypes.py), where the run has them.' }) : null,
-      selectCtl('Expert rule', 'exp', expOptions().map((e) => [e, expLabel(e)]), { title: 'The expert rule changes the truck factors only.' })));
+      expertCtl()));
     if (S.ft !== 'all' && !ftOn()) {
       box.append(el('p', { class: 'small muted' }, `No ${ftLabel(S.ft)} rows for ${S.attr}, ${S.aff} and ${S.rule} in ${R().tag}: the page shows all files.`));
     }
     box.append(subsetPanel());
+  }
+  function expertCtl() {
+    const note = el('span', { class: 'small muted ctl-note' }, 'Only the truck factors (person-TF, firm-TF) and their ratio depend on the expert rule.');
+    if (sweepFor()) {
+      return el('div', { class: 'ctl-group' },
+        selectCtl('Expert rule', 'exp', expOptions().map((e) => [e, expLabel(e)]), { title: 'The expert rule changes the truck factors only.' }), note);
+    }
+    const reason = `no τ sweep for ${attrLabel(S.attr)}, ${S.aff}, ${ruleShort(S.rule)}, ${ftLabel(ftOf())} in ${R().tag}`;
+    const s = el('select', { disabled: true, 'aria-label': 'Expert rule' },
+      el('option', { value: defaultExp(), selected: true, disabled: true }, `${expLabel(defaultExp())} (${reason})`));
+    return el('div', { class: 'ctl-group' }, el('label', { class: 'ctl' }, 'Expert rule', s),
+      el('span', { class: 'small ctl-note ctl-reason' }, `${reason}: the page uses the default rule.`), note);
   }
   function subsetPanel() {
     const all = rows(), inc = included(), a = selectionAgg();
@@ -1622,9 +1672,10 @@
   V.expert = (root) => {
     root.append(el('h1', { text: 'Expert rule' }),
       el('p', { class: 'lede', text: 'The truck factor under each expert rule: the share rule at several values of τ, and the Degree of Authorship (DOA) rule.' }));
-    const K = R().expert_kernel.filter((r) => r.attribution === S.attr && r.identity === S.ident);
+    const K = R().expert_kernel.filter((r) => r.attribution === S.attr && r.identity === S.ident && (r.unit_filter || 'all') === ftOf());
+    const KWF = ftOf() === 'all' ? KW : `kernel-wide (${ftLabel(ftOf())})`;
     if (!K.length) {
-      root.append(placeholder('No expert-rule sweep for this attribution', `The sweep tables of this file (${R().meta.sources.sweep || 'none'}) have no rows for ${S.attr} and ${S.ident} at ${R().tag}. Select an attribution or a release with a sweep.`));
+      root.append(placeholder('No expert-rule sweep for this attribution', `The sweep tables of this file (${R().meta.sources.sweep || 'none'}) have no rows for ${S.attr}, ${S.ident} and ${ftLabel(ftOf())} at ${R().tag}. Select an attribution or a release with a sweep.`));
       return;
     }
     const keyOf = (r) => `${r.affiliation}|${r.expert_rule}|${r.tau}`;
@@ -1636,10 +1687,11 @@
     }
     const kt = [...pair.values()].map((o) => Object.assign(o, { ratio: o.f_tf ? o.p_tf / o.f_tf : null, log2: o.f_tf && o.p_tf ? Math.log2(o.p_tf / o.f_tf) : null }));
     const g = el('div', { class: 'grid2' });
-    root.append(el('h2', { text: `Truck factor against τ, ${KW}` }), g);
+    root.append(el('h2', { text: `Truck factor against τ, ${KWF}` }), g);
     const share = kt.filter((o) => o.rule === 'share');
     const doa = kt.filter((o) => o.rule !== 'share');
     const affs = uniq(kt.map((o) => o.affiliation));
+    const tauMax = Math.max(0.5, ...share.map((o) => o.tau));
     const affColour = { domain: [S.aff, ...affs.filter((a) => a !== S.aff)], range: [css('--firms'), css('--mute'), css('--ink-2')] };
     const c1 = chartBox(), c2 = chartBox();
     g.append(el('div', null, c1), el('div', null, c2));
@@ -1647,14 +1699,14 @@
     const pDoa = doa.find((o) => o.affiliation === S.aff);
     vl(c1, { height: 240, title: { text: 'person-TF', subtitle: pDoa ? `dashed: DOA rule, person-TF ${pDoa.p_tf}` : '' }, layer: [
       { data: { values: pShare }, mark: { type: 'line', point: { filled: true, size: 50 }, color: css('--persons') },
-        encoding: { x: { field: 'tau', type: 'quantitative', title: 'τ, the share threshold of the expert rule', scale: { domain: [0, 0.5] } },
+        encoding: { x: { field: 'tau', type: 'quantitative', title: 'τ, the share threshold of the expert rule', scale: { domain: [0, tauMax] } },
           y: { field: 'p_tf', type: 'quantitative', title: 'person-TF', scale: { zero: true } },
           tooltip: [{ field: 'tau', title: 'τ' }, { field: 'p_tf', title: 'person-TF' }] } },
       pDoa ? { data: { values: [{ y: pDoa.p_tf }] }, mark: { type: 'rule', strokeDash: [5, 4], color: css('--persons') }, encoding: { y: { field: 'y', type: 'quantitative' } } } : null,
     ].filter(Boolean) });
     vl(c2, { height: 240, title: { text: 'firm-TF', subtitle: doa.length ? 'dashed: DOA rule, one line for each affiliation' : '' }, layer: [
       { data: { values: share }, mark: { type: 'line', point: { filled: true, size: 50 } },
-        encoding: { x: { field: 'tau', type: 'quantitative', title: 'τ, the share threshold of the expert rule', scale: { domain: [0, 0.5] } },
+        encoding: { x: { field: 'tau', type: 'quantitative', title: 'τ, the share threshold of the expert rule', scale: { domain: [0, tauMax] } },
           y: { field: 'f_tf', type: 'quantitative', title: 'firm-TF', scale: { zero: true } },
           color: { field: 'affiliation', type: 'nominal', scale: affColour, legend: { orient: 'bottom', title: null } },
           tooltip: [{ field: 'affiliation' }, { field: 'tau', title: 'τ' }, { field: 'f_tf', title: 'firm-TF' }] } },
@@ -1662,7 +1714,7 @@
         encoding: { y: { field: 'f_tf', type: 'quantitative' }, color: { field: 'affiliation', type: 'nominal', scale: affColour },
           tooltip: [{ field: 'affiliation' }, { field: 'f_tf', title: 'firm-TF (DOA)' }] } },
     ] });
-    root.append(el('h3', { text: `The τ sweep and the DOA rule, ${KW}` }),
+    root.append(el('h3', { text: `The τ sweep and the DOA rule, ${KWF}` }),
       table([{ key: 'affiliation', label: 'affiliation' }, { key: 'expert', label: 'expert rule', fmt: (x) => expLabel(x) },
         { key: 'p_tf', label: 'person-TF', num: true, fmt: fInt }, { key: 'f_tf', label: 'firm-TF', num: true, fmt: fInt },
         { key: 'ratio', label: 'ratio', num: true, fmt: (x) => fNum(x) }, { key: 'log2', label: 'log2 ratio', num: true, fmt: (x) => fNum(x) }],
@@ -1883,6 +1935,15 @@
     root.replaceChildren();
     const v = VIEWS.find((x) => x.id === S.view);
     document.title = `${v.title} · KOTA explorer ${R().tag}`;
+    if ((S.view === 'expert' || S.exp !== defaultExp()) && sweepPending()) {
+      const token = renderToken;
+      root.append(el('p', { class: 'small muted', text: 'Decoding the expert-rule sweep…' }));
+      loadSweeps().then(() => { if (token === renderToken) render(); }).catch((e) => {
+        console.error(e);
+        root.replaceChildren(el('p', { class: 'error', text: 'The expert-rule sweep did not load: ' + e.message }));
+      });
+      return;
+    }
     try { V[S.view](root); } catch (e) {
       console.error(e);
       root.append(el('p', { class: 'error', text: 'This section did not render: ' + e.message }));
@@ -1901,7 +1962,7 @@
 
   load().then((data) => {
     B = data;
-    window.KOTA = { bundle: B, state: S, history: historyOf, included, selectionAgg };
+    window.KOTA = { bundle: B, state: S, history: historyOf, sweeps: loadSweeps, included, selectionAgg };
     readHash();
     history.replaceState(null, '', '#' + makeHash());
     render();

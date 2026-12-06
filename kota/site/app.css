@@ -204,6 +204,9 @@ dl.meta dd { margin: 0; overflow-wrap: anywhere; }
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
 /* the global selection */
 .selrow { display: flex; flex-wrap: wrap; gap: var(--s3) var(--s4); align-items: end; }
+.ctl-group { display: flex; gap: var(--s2) var(--s3); align-items: end; flex-wrap: wrap; }
+.ctl-note { max-width: 24em; font-family: var(--font-sans); }
+.ctl-reason { color: var(--div-pos); }
 details.subset { margin-top: var(--s3); border-top: 1px solid var(--rule); padding-top: var(--s2); font-family: var(--font-sans); font-size: 14px; }
 details.subset > summary { cursor: pointer; }
 .subset-body { margin-top: var(--s3); }
