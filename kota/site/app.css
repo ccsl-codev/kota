@@ -282,3 +282,12 @@ h2.subname { margin-bottom: 0; }
 .rs-grid h4 { margin: var(--s3) 0 4px; }
 .rule-doc { border-top: 1px solid var(--rule); margin-top: var(--s4); padding-top: var(--s2); }
 .rule-doc h4 { margin: var(--s3) 0 4px; }
+.gd-canvas { background: #fff; }
+.gd-svg { display: block; }
+.gd-pre { white-space: pre-wrap; overflow-wrap: anywhere; font: 12px/1.45 var(--font-mono, monospace); background: var(--surface); border: 1px solid var(--rule); padding: var(--s2); }
+.at-matrix th, .at-matrix td { white-space: nowrap; }
+.at-matrix th.at-corner { font-weight: normal; color: var(--mute); }
+.at-cell { background: color-mix(in oklab, var(--firms) calc(var(--at, 0) * 70%), transparent); }
+.at-cell.at-self { outline: 1px solid var(--ink); outline-offset: -1px; }
+.at-bar { display: flex; width: 220px; height: 12px; border: 1px solid var(--rule); }
+.at-bar span { display: block; height: 100%; }

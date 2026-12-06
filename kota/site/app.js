@@ -109,6 +109,7 @@
     { id: 'orgs', title: 'Organizations', group: 'Selection' },
     { id: 'expert', title: 'Expert rule', group: 'Selection' },
     { id: 'patchflow', title: 'Patch flow', group: 'Release' },
+    { id: 'history', title: 'History', group: 'Release' },
     { id: 'method', title: 'Method', group: 'Reference' },
     { id: 'limits', title: 'Limitations', group: 'Reference' },
     { id: 'glossary', title: 'Glossary', group: 'Reference' },
@@ -349,7 +350,7 @@
     view: 'overview', rel: '', attr: '', ident: '', aff: '', rule: '', exp: '', sel: '', q: '', min: '0',
     sort: 'units', dir: 'desc', sub: '', xs: 'linear', meas: 'hhi', root: '/', lv: '2', col: 'firm', tiles: '60',
     base: 'firm', zoom: '10', org: '', om: 'commits', layer: 'person', lim: '', open: '', tr: 'Reviewed-by', ft: 'all',
-    tree: '', pfc: '',
+    tree: '', pfc: '', pfd: 'kota',
   };
   const ALWAYS = ['view', 'rel', 'attr', 'ident', 'aff', 'rule'];
   const pick = (v, allowed, ...pref) => {
@@ -395,6 +396,7 @@
     S.tr = /^[A-Za-z-]{1,30}$/.test(S.tr) ? S.tr : 'Reviewed-by';
     S.tree = /^[\w$.:\/@+~,\-]{1,200}$/.test(S.tree || '') ? S.tree : '';
     S.pfc = /^(n|\d{1,4}(\.\d{1,4}){0,600})$/.test(S.pfc || '') ? S.pfc : '';
+    S.pfd = pick(S.pfd, ['kota', 'gitdm']);
   }
   function readHash() {
     let p;
@@ -1098,7 +1100,7 @@
         (inc.has(r.i) ? ` · number ${fInt(pos + 1)} of the ${fInt(order.length)} included subsystems by units` : ' · this subsystem is not in the selection'),
         inc.has(r.i) ? null : [' ', el('button', { class: 'link', type: 'button', onclick: () => { const s = new Set(inc); s.add(r.i); setIncluded(s); } }, 'Include it')]));
     const nav = [['sec-measures', 'Measures'], ['sec-holders', 'Largest holders'], ['sec-curves', 'Curves'], ['sec-tree', 'Folders'],
-      ['sec-orgs', 'Organizations'], ['sec-history', 'History'], ['sec-flow', 'Patch flow'], ['sec-compare', 'Releases']];
+      ['sec-orgs', 'Organizations'], ['sec-history', 'History'], ['sec-alltime', 'All-time code'], ['sec-flow', 'Patch flow'], ['sec-compare', 'Releases']];
     root.append(el('nav', { class: 'toc', 'aria-label': 'Parts of the subsystem page' }, nav.map(([id, t], j) => [j ? ' · ' : '', el('a', { href: '#', target: '_self', onclick: (e) => { e.preventDefault(); const t2 = document.getElementById(id); if (t2) t2.scrollIntoView(); } }, t)])));
     root.append(el('div', { class: 'tiles' },
       tile(fInt(r.units), 'units'), tile(fInt(r.files), 'files'), tile(fInt(r.p_holders), 'persons'), tile(fInt(r.f_holders), 'firms'),
@@ -1208,6 +1210,7 @@
     historyOf(R().tag).then((h) => { if (token === renderToken) historySection(hbox, h, r); })
       .catch((e) => { console.error(e); hbox.replaceChildren(el('p', { class: 'error', text: 'The history views did not load: ' + e.message })); });
     // patch flow
+    root.append(el('h2', { id: 'sec-alltime', text: 'All-time code, deletions and fate' }), subsystemHistory(r));
     root.append(el('h2', { id: 'sec-flow', text: "Trees that carried this subsystem's patches" }), subsystemFlow(r), flowSection(r));
     // comparison
     root.append(el('h2', { id: 'sec-compare', text: 'Releases compared' }), compareSection(r));
@@ -1631,6 +1634,7 @@
 
   // ---- patch flow ----
   V.patchflow = (root) => patchflowPage(root);
+  V.history = (root) => historyPage(root);
 
   // ---- expert rule ----
   V.expert = (root) => {
@@ -1914,6 +1918,15 @@
       });
       return;
     }
+    if (AT_VIEWS.includes(S.view) && atPending()) {
+      const token = renderToken;
+      root.append(el('p', { class: 'small muted', text: 'Decoding the all-time history…' }));
+      loadAlltime().then(() => { if (token === renderToken) render(); }).catch((e) => {
+        console.error(e);
+        if (token === renderToken) render();
+      });
+      return;
+    }
     try { V[S.view](root); } catch (e) {
       console.error(e);
       root.append(el('p', { class: 'error', text: 'This section did not render: ' + e.message }));
@@ -1932,7 +1945,7 @@
 
   load().then((data) => {
     B = data;
-    window.KOTA = { bundle: B, state: S, history: historyOf, sweeps: loadSweeps, flows: loadFlows, included, selectionAgg };
+    window.KOTA = { bundle: B, state: S, history: historyOf, sweeps: loadSweeps, flows: loadFlows, alltime: loadAlltime, included, selectionAgg };
     readHash();
     history.replaceState(null, '', '#' + makeHash());
     render();

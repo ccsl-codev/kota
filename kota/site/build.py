@@ -40,7 +40,10 @@ Page size (at most ``MAX_BYTES``): the page leaves out the attributions of ``SKI
 which the page decompresses only when the expert rule is not the default or the Expert rule page
 opens; the main bundle then keeps the expert rules of each key only. The patch flow of each
 release (tables, the diagram data of ``kota.site.flowview``) is always a block of its own
-(``script.kota-patchflow``), decompressed when a page with the diagram opens. A release to compare with
+(``script.kota-patchflow``, with the gitdm ``treeplot`` image of ``kota.site.gitdm``), decompressed when a
+page with the diagram opens. The all-time tables of ``history-views/alltime/`` (``kota.site.alltime``)
+are a block of their own too (``script.kota-alltime``), decompressed when the History page or a
+subsystem page opens. A release to compare with
 (``--compare``, or a ``--release`` after the first) has firm units of ``FULL_ATTRIBUTION`` (all
 files) only, no organization or MAINTAINERS section tables and, without ``--compare-history``,
 no history views.
@@ -72,7 +75,9 @@ from kota.adapters.base import NON_FIRMS
 from kota.metrics.core import EXPERT_THRESHOLD, SHARE_RULE
 
 from kota.site import content
+from kota.site.alltime import alltime_view
 from kota.site.flowview import flow_view
+from kota.site.gitdm import gitdm_view
 from kota.site.rules import rule_example, rule_stats
 
 log = logging.getLogger("kota.site")
@@ -928,6 +933,7 @@ def patchflow(con, run: Path, ids: set[str]) -> dict | None:
             out["stats"] = _safe_json(json.loads(st.read_text()))
         except ValueError:
             pass
+    out["gitdm"] = gitdm_view(run)
     if not (out["tables"] or out["svg"]):
         return None
     return out
@@ -967,10 +973,11 @@ def build_release(tag: str, roots: list[Path], memory_limit: str, floor: int,
                   mirror: Path | None, lite: bool = False,
                   skip: tuple[str, ...] = SKIP_ATTRIBUTIONS,
                   skip_rules: tuple[str, ...] = SKIP_RULES,
-                  lazy_sweep: bool = False) -> tuple[dict, dict, set[str], dict | None, dict | None]:
+                  lazy_sweep: bool = False) -> tuple[dict, dict, set[str], dict | None, dict | None, dict | None]:
     """One release of the bundle, its history views, its person ids, with ``lazy_sweep`` its
-    expert-rule sweep (the release then keeps the expert rules of each key only) and its patch
-    flow block (the release then keeps a stub: ``{"lazy": true, ...}``). ``lite``
+    expert-rule sweep (the release then keeps the expert rules of each key only), its patch
+    flow block and its all-time block (``kota.site.alltime``; the release then keeps a stub:
+    ``{"lazy": true, ...}`` for each). ``lite``
     (a release to compare with): person curves and firm units of ``FULL_ATTRIBUTION`` (all files)
     only, and no organization or MAINTAINERS section tables (page size). ``skip``: attributions,
     ``skip_rules``: subsystem rules left out of the page."""
@@ -1025,6 +1032,9 @@ def build_release(tag: str, roots: list[Path], memory_limit: str, floor: int,
         log.info("%s: history views, patch flow", tag)
         fids = {f: i for i, f in enumerate(firm_list)}
         hist, hist_src = history_views(con, run, names, fids)
+        alltime, alltime_src = alltime_view(con, run, names, lambda x: None if x is None else fids.setdefault(x, len(fids)))
+        if alltime is not None and _holds_id(alltime, ids):
+            raise BuildError(f"a person id is in the all-time block of {tag}")
         firm_list = list(fids)
         flow = patchflow(con, run, ids)
         files_sql = (_all_units(con, f"read_parquet({_paths(sources['files'])}, union_by_name = true)")
@@ -1049,13 +1059,20 @@ def build_release(tag: str, roots: list[Path], memory_limit: str, floor: int,
                             "orgs": orgs["sources"] if orgs else None,
                             "sections": secs["source"] if secs else None,
                             "history": hist_src, "patchflow": flow["source"] if flow else None,
+                            "alltime": alltime_src or None,
                             "unit_filters": filtered, "type_mix": mix["source"] if mix else None})
     flow_block = None
     if flow is not None:
         flow_block = {"schema": SCHEMA, "tag": tag, "patchflow": flow}
         v = flow.get("view") or {}
         flow = {"lazy": True, "source": flow["source"], "view": bool(v),
-                "trees": len((v.get("nodes") or {}).get("id", [])), "rules": sorted(v.get("subs") or {})}
+                "trees": len((v.get("nodes") or {}).get("id", [])), "rules": sorted(v.get("subs") or {}),
+                "gitdm": bool(flow.get("gitdm"))}
+    alltime_block = None
+    if alltime is not None:
+        alltime_block = {"schema": SCHEMA, "tag": tag, "alltime": alltime}
+        alltime = {"lazy": True, "source": alltime_src, "affs": sorted(alltime["affs"]),
+                   "rules": sorted({r for a in alltime["affs"].values() for r in a["rules"]})}
     full_sweep = None
     if lazy_sweep and sweep_data:
         full_sweep = {"schema": SCHEMA, "tag": tag, "packed": pack_sweep(sweep_data, subs)}
@@ -1066,11 +1083,11 @@ def build_release(tag: str, roots: list[Path], memory_limit: str, floor: int,
                "person_curves": pcurves, "lite": lite, "expert_sweep": sweep_data,
                "sweep_lazy": full_sweep is not None,
                "expert_kernel": kernel_sweep, "tree": tree, "community_map": cmap["map"], "orgs": orgs,
-               "sections": secs, "patchflow": flow, "unit_filters": filtered,
+               "sections": secs, "patchflow": flow, "alltime": alltime, "unit_filters": filtered,
                "rule_stats": rstats, "rule_example": example, "release_stats": window,
                "type_mix": mix["mix"] if mix else None, "filetypes": mix["types"] if mix else None,
                "history_views": {k: sorted(hist[k]) for k in ("ages", "activity", "trailers", "self_review")}}
-    return release, hist, ids, full_sweep, flow_block
+    return release, hist, ids, full_sweep, flow_block, alltime_block
 
 
 def kota_commit() -> str | None:
@@ -1085,20 +1102,23 @@ def make_bundle(tags: list[str], roots: list[Path], *, memory_limit: str = "1.5G
                 floor: int = CURVE_FLOOR, mirror: Path | None = None,
                 limitations: Path | None = None, compare_history: bool = False,
                 skip: tuple[str, ...] = SKIP_ATTRIBUTIONS, skip_rules: tuple[str, ...] = SKIP_RULES,
-                lazy_sweep: bool = False) -> tuple[dict, dict, set[str], dict, dict]:
+                lazy_sweep: bool = False) -> tuple[dict, dict, set[str], dict, dict, dict]:
     """The main bundle, the history bundle of each release (by tag), the person ids, with
     ``lazy_sweep`` the sweep bundle of each release (by tag), and the patch flow bundle of each
-    release that has one (by tag). The releases after the first get a history bundle only with
+    release that has one (by tag), and the all-time bundle of each release that has one (by tag).
+    The releases after the first get a history bundle only with
     ``compare_history`` (page size)."""
-    releases, history, ids, sweeps, flows = [], {}, set(), {}, {}
+    releases, history, ids, sweeps, flows, alltimes = [], {}, set(), {}, {}, {}
     for n, tag in enumerate(tags):
-        rel, hist, rel_ids, sw, fl = build_release(tag, roots, memory_limit, floor, mirror, lite=n > 0, skip=skip,
+        rel, hist, rel_ids, sw, fl, at = build_release(tag, roots, memory_limit, floor, mirror, lite=n > 0, skip=skip,
                                                    skip_rules=skip_rules, lazy_sweep=lazy_sweep)
         releases.append(rel)
         if sw is not None:
             sweeps[tag] = sw
         if fl is not None:
             flows[tag] = fl
+        if at is not None:
+            alltimes[tag] = at
         if n == 0 or compare_history:
             history[tag] = {"schema": SCHEMA, "tag": tag, **hist}
         ids |= rel_ids
@@ -1107,7 +1127,7 @@ def make_bundle(tags: list[str], roots: list[Path], *, memory_limit: str = "1.5G
               "releases": releases,
               "text": {"limitations": content.limitations(limitations),
                        "adapters": content.ADAPTERS}}
-    return bundle, history, ids, sweeps, flows
+    return bundle, history, ids, sweeps, flows, alltimes
 
 
 def encode(bundle: dict) -> tuple[bytes, str]:
@@ -1119,7 +1139,7 @@ def leaked_ids(text: str, ids: set[str]) -> set[str]:
     return {m for m in PERSON_ID.findall(text) if m in ids}
 
 
-APP_INCLUDES = ("pfview.js", "rules.js")
+APP_INCLUDES = ("pfview.js", "gitdmview.js", "histview.js", "rules.js")
 INCLUDE_MARK = "/*@@INCLUDES@@*/"
 
 
@@ -1135,7 +1155,8 @@ def app_script() -> str:
 
 
 def render(b64: str, title: str, noindex: bool = False, history: dict[str, str] | None = None,
-           sweeps: dict[str, str] | None = None, flows: dict[str, str] | None = None) -> str:
+           sweeps: dict[str, str] | None = None, flows: dict[str, str] | None = None,
+           alltimes: dict[str, str] | None = None) -> str:
     template = (HERE / "template.html").read_text()
     template = template.replace("@@HEAD@@", ROBOTS if noindex else "")
     vendor = "\n".join((VENDOR / f).read_text() for f in VENDOR_FILES)
@@ -1148,6 +1169,8 @@ def render(b64: str, title: str, noindex: bool = False, history: dict[str, str] 
                       for tag, b in (sweeps or {}).items())
     blocks += "".join(f'\n<script type="application/octet-stream" class="kota-patchflow" data-tag="{tag}">{b}</script>'
                       for tag, b in (flows or {}).items())
+    blocks += "".join(f'\n<script type="application/octet-stream" class="kota-alltime" data-tag="{tag}">{b}</script>'
+                      for tag, b in (alltimes or {}).items())
     parts = {"@@TITLE@@": title, "@@CSS@@": (HERE / "app.css").read_text(),
              "@@APP@@": app_script(), "@@BUNDLE@@": b64,
              "@@LICENSES@@": licenses, "@@HISTORY@@": blocks}
@@ -1160,7 +1183,7 @@ def render(b64: str, title: str, noindex: bool = False, history: dict[str, str] 
 def build(tags: list[str], out: Path, roots: list[Path] | None = None, *, noindex: bool = False,
           max_bytes: int = MAX_BYTES, **kw) -> dict:
     roots = roots or default_roots()
-    bundle, history, ids, sweeps, flows = make_bundle(tags, roots, **kw)
+    bundle, history, ids, sweeps, flows, alltimes = make_bundle(tags, roots, **kw)
     raw, b64 = encode(bundle)
     leak = leaked_ids(raw.decode(), ids)
     if leak:
@@ -1183,8 +1206,14 @@ def build(tags: list[str], out: Path, roots: list[Path] | None = None, *, noinde
         if leaked_ids(fr.decode(), ids):
             raise BuildError(f"person ids are in the patch flow of {tag}")
         flow_b64[tag] = fb
+    alltime_b64 = {}
+    for tag, at in alltimes.items():
+        ar, ab = encode(at)
+        if leaked_ids(ar.decode(), ids):
+            raise BuildError(f"person ids are in the all-time block of {tag}")
+        alltime_b64[tag] = ab
     html = render(b64, f"KOTA explorer, {', '.join(tags)}", noindex=noindex, history=hist_b64, sweeps=sweep_b64,
-                  flows=flow_b64)
+                  flows=flow_b64, alltimes=alltime_b64)
     if leaked_ids(html, ids):
         raise BuildError("a person id is in the page")
     if len(html.encode()) > max_bytes:
@@ -1198,6 +1227,7 @@ def build(tags: list[str], out: Path, roots: list[Path] | None = None, *, noinde
             "bundle_b64_bytes": len(b64), "history_b64_bytes": hist_raw,
             "sweep_b64_bytes": sum(len(b) for b in sweep_b64.values()),
             "patchflow_b64_bytes": sum(len(b) for b in flow_b64.values()),
+            "alltime_b64_bytes": sum(len(b) for b in alltime_b64.values()),
             "person_ids_checked": len(ids)}
 
 

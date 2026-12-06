@@ -385,7 +385,9 @@
     if (!m) { sec.append(pfNone('The patch flow stage has not run for this release.')); return sec; }
     sec.append(el('p', { class: 'small', text: `The diagram shows the git trees that carried the ${fInt(m.v.nodes.patches[0])} patches of ${(pf.stats && pf.stats.from) || 'the previous release'}..${R().tag} into the mainline. Each box is a tree with the patches that flowed out of it; each line goes to the tree that pulled it. The trees below the trees that Linus pulls are collapsed.` }),
       flowDiagram({ mode: 'plain', def: 'd1', height: 460 }),
-      el('p', { class: 'small' }, el('a', { href: linkTo({ view: 'patchflow' }), target: '_self' }, 'Open the Patch flow page'), ' for every level, the tables and the release statistics.'));
+      el('p', { class: 'small' }, el('a', { href: linkTo({ view: 'patchflow' }), target: '_self' }, 'Open the Patch flow page'), ' for every level, the tables and the release statistics.'),
+      pf.gitdm ? el('p', { class: 'small' }, el('a', { href: linkTo({ view: 'patchflow', pfd: 'gitdm' }), target: '_self', id: 'pf-gitdm-link' }, "Open gitdm's treeplot image of this window"),
+        ' (the tool of LWN\'s "Patch flow into the mainline" diagrams), to compare with this drawing.') : '');
     return sec;
   }
 
@@ -463,9 +465,11 @@
         tile(fInt(nd.direct[0]), 'applied in the mainline'), tile(fInt(merges), 'merges of trees'),
         tile(fPct(merges ? sum(nd.signed_merges) / merges : null), 'signed merges'),
         tile(fInt(nd.signed.filter((x) => !x).length), 'trees with no signed merge')),
-      el('h2', { text: 'Diagram' }),
-      el('p', { class: 'small', text: 'Drag to pan. Use the mouse wheel or the buttons to zoom. Select a tree to see its numbers; the + and − marks expand and collapse the trees below a tree.' }),
-      flowDiagram({ mode: 'plain', def: 'none', height: 640, onPage: true }),
+      el('h2', { id: 'pf-drawing', text: 'Diagram' }),
+      el('div', { class: 'controls' }, seg('Drawing', 'pfd', [['kota', 'KOTA'], ['gitdm', 'gitdm treeplot']])),
+      ...(S.pfd === 'gitdm' ? [gitdmSection()] : [
+        el('p', { class: 'small', text: 'Drag to pan. Use the mouse wheel or the buttons to zoom. Select a tree to see its numbers; the + and − marks expand and collapse the trees below a tree.' }),
+        flowDiagram({ mode: 'plain', def: 'none', height: 640, onPage: true })]),
       el('h2', { text: 'Trees per level' }),
       table([{ key: 'level', label: 'level', num: true }, { key: 'trees', label: 'trees', num: true, fmt: fInt },
         { key: 'signed_trees', label: 'trees with a signed merge', num: true, fmt: fInt },
