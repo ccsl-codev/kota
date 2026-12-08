@@ -1,0 +1,60 @@
+tree,name,reason
+$KORG/mchehab/linux-media,MEDIA INPUT INFRASTRUCTURE (V4L/DVB),MAINTAINERS gives the media tree as linuxtv.org/media.git; Linus pulls this kernel.org copy
+$KORG/soc/soc,ARM AND ARM64 SoC SUB-ARCHITECTURES (COMMON PARTS),the T: line of this section is the soc tree; its branches (soc-dt and others) hold the SoC device trees and drivers
+$KORG/docs/linux,DOCUMENTATION,the documentation tree moved to kernel.org; MAINTAINERS still gives git.lwn.net
+$KORG/ojeda/linux,RUST,MAINTAINERS gives the Rust tree on github.com/Rust-for-Linux
+$KORG/wsa/linux,I2C SUBSYSTEM,the I2C core tree; its files are under drivers/i2c and Documentation/i2c
+$KORG/rmk/linux,ARM PORT,the 32-bit ARM tree; its files are under arch/arm
+$KORG/masahiroy/linux-kbuild,KERNEL BUILD + files below scripts/ (unless maintained elsewhere),the kbuild tree; its files are under scripts and Documentation/kbuild
+$KORG/alarsson/linux-sparc,SPARC + UltraSPARC (sparc/sparc64),its files are under arch/sparc
+$KORG/glaubitz/sh-linux,SUPERH,its files are under arch/sh
+$KORG/lindholm/alpha,ALPHA PORT,its files are under arch/alpha
+$KORG/shawnguo/linux,ARM/FREESCALE IMX / MXC / LAYERSCAPE ARM ARCHITECTURE,the i.MX SoC tree; its branches hold i.MX device trees and bindings
+$KORG/ti/linux,ARM/TEXAS INSTRUMENTS K3 ARCHITECTURE,the TI K3 device tree branches (ti-k3-dt and ti-k3-dts)
+$KORG/khilman/linux-omap,OMAP2+ SUPPORT,the OMAP SoC tree; its files are under arch/arm
+$KORG/mediatek/linux,ARM/Mediatek SoC support,the MediaTek SoC tree; its branches hold MediaTek device trees and SoC drivers
+$KORG/amlogic/linux,ARM/Amlogic Meson SoC support,the Amlogic SoC tree; its files are under arch/arm64
+$KORG/sven/linux,ARM/APPLE MACHINE SUPPORT,the Apple SoC tree; its branches hold Apple device trees and SoC drivers
+$KORG/tegra/linux,TEGRA ARCHITECTURE SUPPORT,the Tegra SoC tree
+$KORG/sudeep.holla/linux:scmi-updates,SYSTEM CONTROL & POWER/MANAGEMENT INTERFACE (SCPI/SCMI) Message Protocol drivers,its files are under drivers/firmware (SCMI)
+$KORG/sudeep.holla/linux:juno-updates,ARM/VERSATILE EXPRESS PLATFORM,the Juno and Versatile Express device trees
+$KORG/asv/linux,ARM/CIRRUS LOGIC EP93XX ARM ARCHITECTURE,the EP93xx tree; its files are under arch/arm
+github.com/Broadcom/stblinux,BROADCOM BCM7XXX ARM ARCHITECTURE,the Broadcom STB SoC tree; its branches hold device trees and SoC code
+$KORG/krzk/linux-dt,OPEN FIRMWARE AND FLATTENED DEVICE TREE BINDINGS,device tree clean-up branches (dt-cleanup and dt64-cleanup) across SoCs
+github.com/BayLibre/clk-meson,ARM/Amlogic Meson SoC CLOCK FRAMEWORK,its files are the Amlogic clock drivers under drivers/clk
+github.com/masneyb/linux,COMMON CLK FRAMEWORK,clock framework clean-up branches; their files are under drivers/clk
+$KORG/chleroy/linux,FREESCALE SOC DRIVERS,its files are under drivers/soc/fsl
+github.com/chleroy/linux,FREESCALE SOC DRIVERS,its files are under drivers/soc/fsl
+$KORG/arnd/playground:config-gpio-legacy,GPIO SUBSYSTEM,a branch that removes the legacy GPIO configuration across architectures
+$KORG/vfs/vfs,FILESYSTEMS (VFS and infrastructure),the VFS tree; each branch is one topic across fs and its tests
+$KORG/viro/vfs:pull-work.unaligned,Tree-wide: unaligned access helpers,a tree-wide change of the VFS maintainer's tree; the files are in many driver folders
+$KORG/akpm/mm:mm-hotfixes-stable,MEMORY MANAGEMENT,the mm hot fixes branch of the mm tree; the fixes touch many folders
+$KORG/tip/tip:timers-cleanups,Tree-wide: timer API clean-up,a tree-wide branch of the tip tree; its files are in many driver folders
+$KORG/tip/tip:objtool-core,OBJTOOL,its files are under tools/objtool
+$KORG/tip/tip:sched-urgent,SCHEDULER,the scheduler fixes branch of the tip tree
+$KORG/jpoimboe/linux,OBJTOOL,the objtool tree; its files are under tools/objtool and kernel/livepatch
+$KORG/ukleinek/linux:device-id-rework,Tree-wide: device ID table rework,a tree-wide branch; its files are in many driver folders and include/linux
+$KORG/kees/linux,KERNEL HARDENING (not covered by other areas),the kernel hardening tree; its branches are tree-wide changes (kmalloc_obj and others)
+$KORG/daniel.lezcano/linux:timers,"CLOCKSOURCE, CLOCKEVENT DRIVERS",its files are under drivers/clocksource
+$KORG/thermal/linux,THERMAL,its files are under drivers/thermal
+www.linux-watchdog.org/linux-watchdog,WATCHDOG DEVICE DRIVERS,its files are under drivers/watchdog
+git.kernel.dk/linux:for-block,BLOCK LAYER,the block tree; MAINTAINERS gives it on kernel.org
+git.kernel.dk/linux:block,BLOCK LAYER,the block tree; MAINTAINERS gives it on kernel.org
+git.kernel.dk/linux:for-io_uring,IO_URING,the io_uring branch of the block maintainer's tree
+git.linux-nfs.org/projects/anna/linux-nfs,"NFS, SUNRPC, AND LOCKD CLIENTS",the NFS client tree; its files are under fs/nfs and net/sunrpc
+$KORG/shuah/linux:linux-cpupower,CPU POWER MONITORING SUBSYSTEM,its files are under tools/power
+github.com/norov/linux,BITMAP API,the bitmap tree
+git.samba.org/sfrench/cifs-2.6,COMMON INTERNET FILE SYSTEM CLIENT (CIFS and SMB3),its files are under fs/smb
+github.com:kleikamp/linux-shaggy,JFS FILESYSTEM,its files are under fs/jfs
+$KORG/cxl/cxl,COMPUTE EXPRESS LINK (CXL),its files are under drivers/cxl
+$KORG/jarkko/linux-tpmdd:for-next-keys,KEYS/KEYRINGS,its files are under security/keys and include/keys
+$KORG/devsec/tsm,TRUSTED EXECUTION ENVIRONMENT SECURITY MANAGER (TSM),its files are under drivers/virt
+$KORG/gregkh/driver-core,"DRIVER CORE, KOBJECTS, DEBUGFS AND SYSFS",its files are under drivers/base and fs/debugfs
+$KORG/vbabka/slab,SLAB ALLOCATOR,the slab tree
+$KORG/rppt/memblock,MEMBLOCK AND MEMORY MANAGEMENT INITIALIZATION,the memblock tree
+$KORG/paulmck/linux-rcu:lkmm-a,LINUX KERNEL MEMORY CONSISTENCY MODEL (LKMM),its files are under tools/memory-model
+$KORG/mellanox/linux,MELLANOX MLX5 core VPI driver,the shared mlx5 branch
+$KORG/chunkuang.hu/linux,DRM DRIVERS FOR MEDIATEK,the MediaTek DRM tree
+git.pengutronix.de/git/lst/linux,DRM DRIVERS FOR VIVANTE GPU IP,the etnaviv tree
+github.com/jeffchen71/nxpwifi,NXP NXPWIFI WIRELESS DRIVER,its files are the nxpwifi driver under drivers/net
+github.com/MorseMicro/linux,MORSE MICRO MM81X WIRELESS DRIVER,its files are the mm81x driver under drivers/net

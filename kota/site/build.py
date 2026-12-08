@@ -959,6 +959,20 @@ def release_window(con, run: Path, ids: set[str]) -> dict | None:
     return st
 
 
+def tree_labels(con, run: Path, names: dict[str, list[str]]) -> tuple[dict, str | None]:
+    """Readable names of the ``patchflow-tree`` subsystems (``kota.stages.tree_names``):
+    ``{rule: {tree: [label, source, section or reason]}}`` for the rules and trees of the run."""
+    src = run / "patchflow-tree" / "tree_names.parquet"
+    if not src.is_file():
+        return {}, None
+    out: dict[str, dict[str, list]] = {}
+    for rule, tree, lab, source, section, reason in con.execute(
+            f"SELECT rule, tree, label, source, section, reason FROM read_parquet({_lit(src)})").fetchall():
+        if tree in set(names.get(rule) or ()):
+            out.setdefault(rule, {})[tree] = [lab, source, section or reason]
+    return out, (_rel(src, run) if out else None)
+
+
 def firm_labels(con, run: Path, ids: list[str]) -> dict[str, str]:
     """Display names of the firm ids, from ``orgs/*/org_summary.parquet``."""
     paths = sorted((run / "orgs").glob("*/org_summary.parquet"))
@@ -1052,6 +1066,7 @@ def build_release(tag: str, roots: list[Path], memory_limit: str, floor: int,
         rstats = rule_stats(subs, kernel)
         example = None if lite else rule_example(con, files_sql, run, list(names))
         labels = firm_labels(con, run, firm_list)
+        sub_labels, sub_labels_src = tree_labels(con, run, names)
         meta = run_meta(con, run, sources, commit)
     finally:
         con.close()
@@ -1059,7 +1074,7 @@ def build_release(tag: str, roots: list[Path], memory_limit: str, floor: int,
                             "orgs": orgs["sources"] if orgs else None,
                             "sections": secs["source"] if secs else None,
                             "history": hist_src, "patchflow": flow["source"] if flow else None,
-                            "alltime": alltime_src or None,
+                            "alltime": alltime_src or None, "tree_names": sub_labels_src,
                             "unit_filters": filtered, "type_mix": mix["source"] if mix else None})
     flow_block = None
     if flow is not None:
@@ -1079,7 +1094,7 @@ def build_release(tag: str, roots: list[Path], memory_limit: str, floor: int,
         sweep_data = {k: {c: v[c] for c in ("experts", "rule", "tau")} for k, v in sweep_data.items()}
     release = {"tag": tag, "meta": meta, "combos": combos, "rules": rules, "curve_floor": floor,
                "names": names, "subsystems": subs, "kernel": kernel, "overlap": over,
-               "firm_ids": firm_list, "firm_labels": labels, "firm_units": firms,
+               "firm_ids": firm_list, "firm_labels": labels, "firm_units": firms, "sub_labels": sub_labels,
                "person_curves": pcurves, "lite": lite, "expert_sweep": sweep_data,
                "sweep_lazy": full_sweep is not None,
                "expert_kernel": kernel_sweep, "tree": tree, "community_map": cmap["map"], "orgs": orgs,

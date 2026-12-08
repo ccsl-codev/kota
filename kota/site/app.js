@@ -140,6 +140,12 @@
   const namesOf = (rel = R(), rule = S.rule) => rel.names[rule] || [];
   const firmName = (rel, i) => { const id = rel.firm_ids[i]; return (rel.firm_labels && rel.firm_labels[id]) || id; };
   const firmLabel = (rel, id) => (rel.firm_labels && rel.firm_labels[id]) || id;
+  const subInfo = (name, rel = R(), rule = S.rule) => ((rel.sub_labels || {})[rule] || {})[name] || null;
+  const subText = (name, rel = R(), rule = S.rule) => { const x = subInfo(name, rel, rule); return x ? x[0] : name; };
+  const treeNameNote = (x) => ({ maintainers: `name: the MAINTAINERS section ${x[2]}, whose T: line is this tree`,
+    hand: `name: KOTA's hand table of tree names (${x[2] || 'no reason given'})`, fixed: 'name: fixed by KOTA',
+    none: `no name: ${x[2] || 'no MAINTAINERS section has this tree in a T: line'}` })[x[1]] || '';
+  const subByText = (v, rel = R(), rule = S.rule) => (rel.names[rule] || []).find((n) => n === v || subText(n, rel, rule) === v) || null;
 
   function rowsOf(rel = R(), rule = S.rule, exp = S.exp) {
     const key = `rows#${rel.tag}#${subKey(rule, rel)}#${exp}`;
@@ -555,7 +561,7 @@
     return el('label', { class: 'ctl' }, label, el('span', { style: 'display:flex;gap:8px;align-items:center' }, r, out));
   }
   const placeholder = (title, text) => el('div', { class: 'placeholder' }, el('h3', { text: title }), para(text));
-  const subLink = (name, text) => el('a', { href: linkTo({ view: 'subsystem', sub: name }), target: '_self' }, text || name);
+  const subLink = (name, text) => el('a', { href: linkTo({ view: 'subsystem', sub: name }), target: '_self', title: subInfo(name) ? name : null }, text || subText(name));
 
   // ---------- the global selection panel ----------
   const SEL_SHOW = 400;
@@ -599,8 +605,8 @@
     const all = rows(), inc = included(), a = selectionAgg();
     const det = el('details', { class: 'subset', open: S.open ? true : null });
     det.addEventListener('toggle', () => { if ((det.open ? '1' : '') !== S.open) { S.open = det.open ? '1' : ''; history.replaceState(null, '', '#' + makeHash()); if (det.open) fill(); } });
-    const exNames = all.filter((r) => !inc.has(r.i)).map((r) => r.name);
-    const incNames = all.filter((r) => inc.has(r.i)).map((r) => r.name);
+    const exNames = all.filter((r) => !inc.has(r.i)).map((r) => subText(r.name));
+    const incNames = all.filter((r) => inc.has(r.i)).map((r) => subText(r.name));
     const short = (list, w) => {
       const head = list.slice(0, 4).join(' · ');
       return `${w} (${fInt(list.length)}): ${head}${list.length > 4 ? ` · and ${fInt(list.length - 4)} more` : ''}`;
@@ -615,7 +621,7 @@
     function fill() {
       body.replaceChildren();
       const q = S.q.toLowerCase(), min = +S.min;
-      const shown = all.filter((r) => r.units >= min && (!q || r.name.toLowerCase().includes(q)));
+      const shown = all.filter((r) => r.units >= min && (!q || r.name.toLowerCase().includes(q) || subText(r.name).toLowerCase().includes(q)));
       shown.sort((x, y) => y.units - x.units);
       const search = el('input', { type: 'search', value: S.q, placeholder: 'Part of a name', 'aria-label': 'Search subsystems' });
       search.addEventListener('input', debounce(() => { S.q = search.value; history.replaceState(null, '', '#' + makeHash()); fill(); search.focus(); }, 250));
@@ -636,7 +642,7 @@
       for (const r of shown.slice(0, SEL_SHOW)) {
         const cb = el('input', { type: 'checkbox', checked: inc.has(r.i) ? true : null });
         cb.addEventListener('change', () => { const s = new Set(inc); if (cb.checked) s.add(r.i); else s.delete(r.i); setIncluded(s); });
-        list.append(el('li', null, el('label', null, cb, ' ', el('span', { class: 'nm' }, r.name), el('span', { class: 'u' }, fBig(r.units)))));
+        list.append(el('li', null, el('label', null, cb, ' ', el('span', { class: 'nm', title: subInfo(r.name) ? r.name : null }, subText(r.name)), el('span', { class: 'u' }, fBig(r.units)))));
       }
       body.append(list,
         el('p', { class: 'caption' }, `${fInt(shown.length)} subsystems match the search and the size filter` +
@@ -717,7 +723,7 @@
     if (list.length > tableLimit) root.append(el('p', { class: 'more' }, el('button', { type: 'button', onclick: () => { tableLimit += 200; render(); } }, `Show 200 more (${fInt(list.length - tableLimit)} not shown)`)));
     // scatter
     const log = S.xs === 'log';
-    const pts = list.filter((r) => isNum(r.p_tf) && isNum(r.f_tf) && (!log || (r.p_tf > 0 && r.f_tf > 0)));
+    const pts = list.filter((r) => isNum(r.p_tf) && isNum(r.f_tf) && (!log || (r.p_tf > 0 && r.f_tf > 0))).map((r) => ({ ...r, label: subText(r.name) }));
     const dropped = list.length - pts.length;
     root.append(el('h2', { text: 'Person-TF against firm-TF' }), el('div', { class: 'controls' }, seg('Axes', 'xs', [['linear', 'linear'], ['log', 'log']])));
     const c2 = chartBox('chart tall');
@@ -732,7 +738,7 @@
           size: { field: 'units', type: 'quantitative', scale: { type: 'sqrt', range: [12, 500] }, legend: null },
           color: { field: 'reversed', type: 'nominal', scale: { domain: [false, true], range: [css('--persons'), css('--div-pos')] }, legend: { orient: 'bottom', title: 'reversed (person-TF < firm-TF)' } },
           href: { field: 'href' },
-          tooltip: [{ field: 'name', title: 'subsystem' }, { field: 'p_tf', title: 'person-TF' }, { field: 'f_tf', title: 'firm-TF' }, { field: 'log2_ratio', format: '.2f', title: 'log2 ratio' }, { field: 'units', format: ',', title: 'units' }] } },
+          tooltip: [{ field: 'label', title: 'subsystem' }, { field: 'p_tf', title: 'person-TF' }, { field: 'f_tf', title: 'firm-TF' }, { field: 'log2_ratio', format: '.2f', title: 'log2 ratio' }, { field: 'units', format: ',', title: 'units' }] } },
     ] }).then((r) => { if (r && r.view) r.view.addEventListener('click', (ev, item) => { if (item && item.datum && item.datum.name) go({ view: 'subsystem', sub: item.datum.name }); }); });
     root.append(el('p', { class: 'caption' }, `${fInt(pts.length)} subsystems. The dashed line is person-TF = firm-TF; points under it are reversed. Select a point to open its subsystem page.` + (dropped ? ` ${fInt(dropped)} subsystems with no truck factor${log ? ' or a truck factor of 0' : ''} are not in the chart.` : '')));
     // ratio distribution
@@ -1086,16 +1092,18 @@
     const pos = order.findIndex((x) => x.i === r.i);
     const listId = 'subpick';
     const inp = el('input', { type: 'search', list: listId, placeholder: 'Type a subsystem name', style: 'width:min(30em,100%)', 'aria-label': 'Open a subsystem' });
-    const open = () => { const v = inp.value.trim(); if (rowByName(v)) go({ sub: v }); };
+    const open = () => { const v = subByText(inp.value.trim()); if (v && rowByName(v)) go({ sub: v }); };
     inp.addEventListener('change', open);
     inp.addEventListener('keydown', (e) => { if (e.key === 'Enter') open(); });
     root.append(el('div', { class: 'controls' },
       el('label', { class: 'ctl' }, 'Subsystem (all names of the rule)', inp),
-      el('datalist', { id: listId }, rows().map((x) => el('option', { value: x.name }))),
+      el('datalist', { id: listId }, rows().map((x) => el('option', { value: subText(x.name) }))),
       el('div', { class: 'ctl' }, el('span', { class: 'muted small' }, 'In the selection, by units'), el('div', { class: 'btns' },
         el('button', { type: 'button', disabled: pos <= 0 ? true : null, onclick: () => go({ sub: order[pos - 1].name }) }, '‹ larger'),
         el('button', { type: 'button', disabled: pos < 0 || pos >= order.length - 1 ? true : null, onclick: () => go({ sub: order[pos + 1].name }) }, 'smaller ›')))));
-    root.append(el('h2', { class: 'subname', text: r.name }),
+    const si = subInfo(r.name);
+    root.append(el('h2', { class: 'subname', text: subText(r.name) }),
+      si ? el('p', { class: 'small' }, el('span', { class: 'mono' }, r.name), ' · ', treeNameNote(si)) : null,
       el('p', { class: 'small muted' }, `${ruleLabel(S.rule)} · ${R().tag} · ${attrLabel(S.attr)} · ${S.aff}` +
         (inc.has(r.i) ? ` · number ${fInt(pos + 1)} of the ${fInt(order.length)} included subsystems by units` : ' · this subsystem is not in the selection'),
         inc.has(r.i) ? null : [' ', el('button', { class: 'link', type: 'button', onclick: () => { const s = new Set(inc); s.add(r.i); setIncluded(s); } }, 'Include it')]));
@@ -1394,7 +1402,7 @@
       el('div', { class: 'controls' }, seg('Measure', 'meas', Object.entries(MEAS).map(([k, v]) => [k, v[0].split(' (')[0]])), seg('Axes', 'xs', [['linear', 'linear'], ['log', 'log']])));
     const log = S.xs === 'log';
     const list = incRows();
-    const pts = list.filter((r) => isNum(r[pk]) && isNum(r[fk]) && (!log || (r[pk] > 0 && r[fk] > 0))).map((r) => ({ name: r.name, x: r[fk], y: r[pk], units: r.units }));
+    const pts = list.filter((r) => isNum(r[pk]) && isNum(r[fk]) && (!log || (r[pk] > 0 && r[fk] > 0))).map((r) => ({ name: r.name, label: subText(r.name), x: r[fk], y: r[pk], units: r.units }));
     const mx = dom ? dom[1] : Math.max(1, ...pts.map((p) => Math.max(p.x, p.y)));
     const c = chartBox('chart tall');
     root.append(el('h2', { text: `${label}: persons against firms` }), c);
@@ -1406,7 +1414,7 @@
         encoding: { x: { field: 'x', type: 'quantitative', scale: sc(dom), title: `${label}, firms${log ? ' (log scale)' : ''}` },
           y: { field: 'y', type: 'quantitative', scale: sc(dom), title: `${label}, persons${log ? ' (log scale)' : ''}` },
           size: { field: 'units', type: 'quantitative', scale: { type: 'sqrt', range: [12, 500] }, legend: null },
-          tooltip: [{ field: 'name', title: 'subsystem' }, { field: 'y', title: 'persons', format: '.4~f' }, { field: 'x', title: 'firms', format: '.4~f' }, { field: 'units', format: ',' }] } },
+          tooltip: [{ field: 'label', title: 'subsystem' }, { field: 'y', title: 'persons', format: '.4~f' }, { field: 'x', title: 'firms', format: '.4~f' }, { field: 'units', format: ',' }] } },
     ] }).then((res) => { if (res && res.view) res.view.addEventListener('click', (ev, item) => { if (item && item.datum && item.datum.name) go({ view: 'subsystem', sub: item.datum.name }); }); });
     root.append(el('p', { class: 'caption', text: `${fInt(pts.length)} of ${fInt(list.length)} included subsystems. The dashed line is person value = firm value. Select a point to open its subsystem page.` }));
     const dist = [];
@@ -1794,7 +1802,7 @@
         { k: 'file built', v: `${B.built}, KOTA ${B.builder.kota_version}, commit ${B.builder.kota_commit || '–'}` },
       ]),
       el('h3', { text: 'Source tables' }),
-      el('ul', { class: 'small mono' }, [...m.sources.metrics, ...m.sources.holders, ...m.sources.files, m.sources.sweep, ...(m.sources.tree || []), ...(m.sources.orgs || []), m.sources.sections, ...(m.sources.history || []), m.sources.patchflow].filter(Boolean).map((p) => el('li', null, p))));
+      el('ul', { class: 'small mono' }, [...m.sources.metrics, ...m.sources.holders, ...m.sources.files, m.sources.sweep, ...(m.sources.tree || []), ...(m.sources.orgs || []), m.sources.sections, m.sources.tree_names, ...(m.sources.history || []), m.sources.patchflow].filter(Boolean).map((p) => el('li', null, p))));
     if (m.adapters) {
       root.append(el('h3', { text: 'Adapter versions (run.parquet)' }),
         table([{ key: 'kind', label: 'kind' }, { key: 'name', label: 'name' }, { key: 'version', label: 'version', cls: 'mono' },
