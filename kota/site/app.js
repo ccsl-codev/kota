@@ -111,6 +111,7 @@
     { id: 'patchflow', title: 'Patch flow', group: 'Release' },
     { id: 'history', title: 'History', group: 'Release' },
     { id: 'method', title: 'Method', group: 'Reference' },
+    { id: 'tree-names', title: 'Tree names', group: 'Reference' },
     { id: 'limits', title: 'Limitations', group: 'Reference' },
     { id: 'glossary', title: 'Glossary', group: 'Reference' },
   ];
@@ -1880,6 +1881,74 @@
     ['Affiliation adapter', 'The adapter that maps e-mail addresses to organizations (for example orgdb-4.9).'],
     ['Release', 'A kernel tag (for example v7.3). Each release measures the code that is alive at the tag.'],
   ];
+  // ---------- tree names: review the names of the patch-flow trees ----------
+  const TN = { src: 'all', q: '', show: 250 };
+  const TN_KEY = 'kota-tree-names-edits';
+  let tnMem = {};
+  const tnEdits = () => { try { return JSON.parse(localStorage.getItem(TN_KEY) || '{}'); } catch (e) { return tnMem; } };
+  const tnSave = (o) => { tnMem = o; try { localStorage.setItem(TN_KEY, JSON.stringify(o)); } catch (e) { /* no storage */ } };
+  const csvCell = (v) => (/[",\n]/.test(v) ? `"${String(v).replace(/"/g, '""')}"` : String(v));
+  V['tree-names'] = (root) => {
+    const labels = R().sub_labels || {};
+    const rules = Object.keys(labels).sort();
+    root.append(el('h2', { text: 'Tree names' }));
+    if (!rules.length) { root.append(el('p', { text: 'This release has no names for the patch-flow trees.' })); return; }
+    const rule = rules.includes(S.rule) ? S.rule : rules[0];
+    root.append(el('p', null, 'A subsystem of a patch-flow rule is a maintainer git tree. Its name comes from one of four sources: ',
+      el('strong', null, 'maintainers'), ' (the MAINTAINERS section whose T: line is the tree), ', el('strong', null, 'hand'),
+      ' (the hand table kota/data/tree_names.csv), ', el('strong', null, 'fixed'), ' (mainline and “(no recent patch)”) or ',
+      el('strong', null, 'none'), ' (the tree id). Type a new name in a row to change it. Your changes stay in this browser. ',
+      '“Copy changes” puts them on the clipboard as rows of the hand table (tree,name,reason).'));
+    const rows = rowsOf(R(), rule);
+    const units = new Map(rows.map((r) => [r.name, r.units]));
+    const all = Object.entries(labels[rule]).map(([tree, x]) => ({ tree, label: x[0], source: x[1], detail: x[2] || '', name: x[3] || '', units: units.get(tree) || 0 }));
+    all.sort((a, b) => b.units - a.units || a.tree.localeCompare(b.tree));
+    const counts = {}; for (const r of all) counts[r.source] = (counts[r.source] || 0) + 1;
+    const edits = tnEdits();
+    const changes = el('pre', { class: 'entry', 'aria-label': 'Changed rows' });
+    const nChanged = el('span', { class: 'small muted' });
+    const showChanges = () => {
+      const e = tnEdits(); const keys = Object.keys(e).sort();
+      changes.textContent = keys.length ? ['tree,name,reason'].concat(keys.map((k) => [k, e[k].name, e[k].reason || 'reviewed in the explorer'].map(csvCell).join(','))).join('\n') : 'No changes.';
+      nChanged.textContent = `${fInt(keys.length)} changed ${keys.length === 1 ? 'tree' : 'trees'}`;
+    };
+    const ruleSel = el('select', { 'aria-label': 'Rule', onchange: (e) => go({ rule: e.target.value }) },
+      rules.map((r) => el('option', { value: r, selected: r === rule ? true : null }, ruleLabel(r))));
+    const srcSel = el('select', { 'aria-label': 'Source', onchange: (e) => { TN.src = e.target.value; render(); } },
+      [['all', `all (${fInt(all.length)})`]].concat(['maintainers', 'hand', 'fixed', 'none'].map((k) => [k, `${k} (${fInt(counts[k] || 0)})`]))
+        .map(([v, t]) => el('option', { value: v, selected: v === TN.src ? true : null }, t)));
+    const search = el('input', { type: 'search', value: TN.q, placeholder: 'Part of a name or tree id', 'aria-label': 'Search trees' });
+    search.addEventListener('input', debounce(() => { TN.q = search.value; render(); }, 300));
+    const copy = el('button', { type: 'button', onclick: () => { navigator.clipboard.writeText(changes.textContent).then(() => { copy.textContent = 'Copied'; setTimeout(() => { copy.textContent = 'Copy changes'; }, 1500); }); } }, 'Copy changes');
+    const clear = el('button', { type: 'button', onclick: () => { if (confirm('Remove all your changes from this browser?')) { tnSave({}); render(); } } }, 'Clear changes');
+    root.append(el('div', { class: 'controls' }, el('label', { class: 'ctl' }, 'Rule', ruleSel), el('label', { class: 'ctl' }, 'Source', srcSel),
+      el('label', { class: 'ctl' }, 'Search', search), el('div', { class: 'ctl' }, nChanged, el('div', { class: 'btns' }, copy, clear))));
+    const q = TN.q.toLowerCase();
+    const shown = all.filter((r) => (TN.src === 'all' || r.source === TN.src) && (!q || r.tree.toLowerCase().includes(q) || r.label.toLowerCase().includes(q)));
+    const nameCell = (r) => {
+      const cur = edits[r.tree] ? edits[r.tree].name : r.name;
+      const inp = el('input', { type: 'text', value: cur, placeholder: '(no name)', 'aria-label': `Name of ${r.tree}`, style: 'width:min(28em,100%)' });
+      inp.addEventListener('change', () => {
+        const e = tnEdits(); const v = inp.value.trim();
+        if (v === r.name || !v) delete e[r.tree]; else e[r.tree] = { name: v };
+        tnSave(e); inp.classList.toggle('changed', !!e[r.tree]); showChanges();
+      });
+      if (edits[r.tree]) inp.classList.add('changed');
+      return inp;
+    };
+    root.append(table([
+      { key: 'tree', label: 'tree id', cls: 'mono', cell: (r) => el('a', { href: linkTo({ view: 'subsystem', sub: r.tree, rule }), target: '_self' }, r.tree) },
+      { key: 'name', label: 'name', cell: nameCell },
+      { key: 'source', label: 'source' },
+      { key: 'detail', label: 'section or reason', cell: (r) => r.source === 'maintainers' ? 'MAINTAINERS section' + (r.detail !== r.name ? `: ${r.detail}` : '') : r.detail },
+      { key: 'units', label: 'units', num: true, fmt: fInt },
+    ], shown.slice(0, TN.show)));
+    if (shown.length > TN.show) root.append(el('p', { class: 'caption' }, `The ${fInt(TN.show)} largest of ${fInt(shown.length)} trees are in the table. `,
+      el('button', { class: 'link', type: 'button', onclick: () => { TN.show += 500; render(); } }, 'Show 500 more')));
+    root.append(el('h3', { text: 'Your changes' }), changes);
+    showChanges();
+  };
+
   V.glossary = (root) => {
     root.append(el('h1', { text: 'Glossary' }),
       el('dl', { class: 'gloss' }, GLOSSARY.map(([t, d]) => [el('dt', { id: 'g-' + t.toLowerCase().replace(/[^a-z0-9]+/g, '-') }, t), el('dd', null, d)])));

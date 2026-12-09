@@ -961,15 +961,15 @@ def release_window(con, run: Path, ids: set[str]) -> dict | None:
 
 def tree_labels(con, run: Path, names: dict[str, list[str]]) -> tuple[dict, str | None]:
     """Readable names of the ``patchflow-tree`` subsystems (``kota.stages.tree_names``):
-    ``{rule: {tree: [label, source, section or reason]}}`` for the rules and trees of the run."""
+    ``{rule: {tree: [label, source, section or reason, name]}}`` for the rules and trees of the run."""
     src = run / "patchflow-tree" / "tree_names.parquet"
     if not src.is_file():
         return {}, None
     out: dict[str, dict[str, list]] = {}
-    for rule, tree, lab, source, section, reason in con.execute(
-            f"SELECT rule, tree, label, source, section, reason FROM read_parquet({_lit(src)})").fetchall():
+    for rule, tree, lab, source, section, reason, name in con.execute(
+            f"SELECT rule, tree, label, source, section, reason, name FROM read_parquet({_lit(src)})").fetchall():
         if tree in set(names.get(rule) or ()):
-            out.setdefault(rule, {})[tree] = [lab, source, section or reason]
+            out.setdefault(rule, {})[tree] = [lab, source, section or reason, name]
     return out, (_rel(src, run) if out else None)
 
 

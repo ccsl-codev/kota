@@ -125,6 +125,7 @@ def test_build_and_site_labels(tmp_path):
     assert got == {"$KORG/jic23/iio:togreg": ("IIO SUBSYSTEM AND DRIVERS", "maintainers"),
                    "mainline": ("Applied by Linus", "fixed")}
     labels, src = tree_labels(con, run, {"r": ["$KORG/jic23/iio:togreg"]})
-    assert labels == {"r": {"$KORG/jic23/iio:togreg": ["IIO SUBSYSTEM AND DRIVERS", "maintainers", "IIO SUBSYSTEM AND DRIVERS"]}}
+    assert labels == {"r": {"$KORG/jic23/iio:togreg": ["IIO SUBSYSTEM AND DRIVERS", "maintainers", "IIO SUBSYSTEM AND DRIVERS",
+                                                    "IIO SUBSYSTEM AND DRIVERS"]}}
     assert src.endswith("patchflow-tree/tree_names.parquet")
     assert tree_labels(con, tmp_path / "none", {"r": []}) == ({}, None)
