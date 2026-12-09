@@ -292,4 +292,3 @@ h2.subname { margin-bottom: 0; }
 .at-bar { display: flex; width: 220px; height: 12px; border: 1px solid var(--rule); }
 .at-bar span { display: block; height: 100%; }
 
-input.changed { border-color: var(--accent); background: color-mix(in oklch, var(--accent) 10%, transparent); }
