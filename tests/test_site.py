@@ -205,6 +205,10 @@ def test_sections_carry_public_maintainer_names(built):
     assert "maintPanel" in html and 'name="robots"' not in html
 
 
+def test_page_states_the_holder_rule(built):
+    assert "A holder has at least 1 unit. Holders with 0 units are not counted." in built[0].read_text()
+
+
 def test_noindex_adds_the_robots_meta(tmp_path):
     make_run(tmp_path / "runs")
     out = tmp_path / "x.html"

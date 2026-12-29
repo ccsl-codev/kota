@@ -1769,7 +1769,7 @@
       para(['First, an expert rule gives each file its experts. Then a greedy loop removes holders. Each step removes the holder that is the only expert of the most files; when no holder is the only expert of a file, the step removes the holder that is an expert of the most files that still have an expert. The loop stops when more than 50% of the files have no expert (orphan files). The truck factor (TF) is the number of holders removed.',
         'Ties: the holder with more units goes first, then the holder with the larger id. Person-TF is the TF of the person layer, firm-TF the TF of the firm layer.']),
       el('h2', { text: 'Pony Factor and Elephant Factor' }),
-      para('The Elephant Factor is the fewest holders, largest first, whose units together reach at least 50% of the kept units. On the person layer it is the Pony Factor. On the firm layer the kept units are the firm units. Major owners are the same holders counted with strictly more than 50%; minor owners are all other holders.'),
+      para('The Elephant Factor is the fewest holders, largest first, whose units together reach at least 50% of the kept units. On the person layer it is the Pony Factor. On the firm layer the kept units are the firm units. Major owners are the same holders counted with strictly more than 50%; minor owners are all other holders. A holder has at least 1 unit. Holders with 0 units are not counted.'),
       para('For one subsystem or folder and one layer, KOTA does these steps:'),
       el('ol', null, [
         el('li', null, 'Add the units of each holder over all the files.'),

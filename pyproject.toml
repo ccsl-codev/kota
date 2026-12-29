@@ -9,7 +9,11 @@ requires-python = ">=3.12"
 dependencies = ["duckdb>=1.1"]
 
 [dependency-groups]
-dev = ["pytest>=8"]
+dev = [
+    "hypothesis>=6.179.0",
+    "mutmut>=3.10.0",
+    "pytest>=8",
+]
 
 [project.scripts]
 kota = "kota.cli:main"
@@ -20,3 +24,19 @@ build-backend = "hatchling.build"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+
+[tool.mutmut]
+source_paths = ["kota/"]
+only_mutate = ["kota/metrics/*"]
+pytest_add_cli_args_test_selection = [
+    "tests/test_metrics.py",
+    "tests/test_metric_properties.py",
+    "tests/test_doa.py",
+    "tests/test_pilone.py",
+    "tests/test_measure.py",
+]
+
+[tool.kota.mutation]
+min_score = 0.80
+min_score_source = "Stryker default thresholds.high = 80 (https://stryker-mutator.io/docs/stryker-js/configuration/)"
+min_score_approved = "author, 2026-12-29"

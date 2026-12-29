@@ -48,6 +48,11 @@ subsystem page opens. A release to compare with
 files) only, no organization or MAINTAINERS section tables and, without ``--compare-history``,
 no history views.
 
+Build time: the bundle field ``built`` is the time of the build, or the time that
+``KOTA_SOURCE_DATE_EPOCH`` gives (seconds since 1970, UTC). With ``KOTA_SOURCE_DATE_EPOCH`` set,
+the same tables give the same bytes. The build does not read ``SOURCE_DATE_EPOCH``: ``devenv
+shell`` always sets it to 1980-01-01.
+
     python -m kota.site.build --release v7.3 --compare v7.2 --out ~/Projects/kota-work/site/kota-explorer-v7.3.html
     python -m kota.site.build --release v7.3 --compare v7.2 --skip-attribution none --lazy-sweep --out ...
 """
@@ -183,8 +188,8 @@ def connect(memory_limit: str) -> duckdb.DuckDBPyConnection:
     return con
 
 
-def _columns(con, view: str) -> set[str]:
-    return {r[0] for r in con.execute(f"DESCRIBE SELECT * FROM {view}").fetchall()}
+def _columns(con, view: str) -> list[str]:
+    return [r[0] for r in con.execute(f"DESCRIBE SELECT * FROM {view}").fetchall()]
 
 
 def _rows(con, sql: str, params: list | None = None) -> list[dict]:
@@ -210,7 +215,7 @@ def _key(*parts: str) -> str:
     return "|".join(parts)
 
 
-def _default_filter(cols: set[str]) -> str:
+def _default_filter(cols: list[str]) -> str:
     if "expert_rule" not in cols:
         return "TRUE"
     return (f"coalesce(expert_rule, {_lit(SHARE_RULE)}) = {_lit(SHARE_RULE)} "
@@ -288,7 +293,7 @@ def subsystem_tables(con, names: dict[str, list[str]], suffix: str = "") -> tupl
                      CASE WHEN layer = 'firm' THEN share_firm ELSE share END AS s,
                      row_number() OVER (PARTITION BY {', '.join(KEYS)}, subsystem_rule, subsystem, layer
                                         ORDER BY units DESC, holder) AS rk
-              FROM h WHERE layer = 'person' OR share_firm IS NOT NULL)
+              FROM h WHERE units > 0 AND (layer = 'person' OR share_firm IS NOT NULL))
             SELECT {', '.join(KEYS)}, subsystem_rule, subsystem, layer,
                    sum(s) FILTER (rk <= 1) AS cr1, sum(s) FILTER (rk <= 4) AS cr4,
                    sum(s) FILTER (rk <= 10) AS cr10
@@ -587,7 +592,7 @@ def community_map(con, run: Path, sources: dict, commit: str | None, mirror: Pat
             a AS (SELECT attribution, path, units, unnest(subsystems) AS c FROM f WHERE subsystem_rule = 'maintainers-list'),
             b AS (SELECT attribution, path, unnest(subsystems) AS s FROM f WHERE subsystem_rule = 'maintainers-section')
             SELECT a.attribution, c, s, sum(units) FROM a JOIN b USING (attribution, path)
-            GROUP BY ALL ORDER BY 1, 2, 4 DESC""").fetchall()
+            GROUP BY ALL ORDER BY 1, 2, 4 DESC, 3""").fetchall()
         if rows:
             first = rows[0][0]
             out: dict[str, list] = {}
@@ -619,7 +624,7 @@ def community_map(con, run: Path, sources: dict, commit: str | None, mirror: Pat
             for s in ss:
                 acc[(c, s)] = acc.get((c, s), 0) + int(w)
     out = {}
-    for (c, s), w in sorted(acc.items(), key=lambda kv: (kv[0][0], -kv[1])):
+    for (c, s), w in sorted(acc.items(), key=lambda kv: (kv[0][0], -kv[1], kv[0][1])):
         out.setdefault(c, []).append([s, w])
     return {"source": f"MAINTAINERS at {commit[:12]} and cregit-tokens units", "map": out}
 
@@ -1113,6 +1118,11 @@ def kota_commit() -> str | None:
         return None
 
 
+def build_time() -> datetime:
+    epoch = os.environ.get("KOTA_SOURCE_DATE_EPOCH")
+    return datetime.fromtimestamp(int(epoch), timezone.utc) if epoch else datetime.now(timezone.utc)
+
+
 def make_bundle(tags: list[str], roots: list[Path], *, memory_limit: str = "1.5GB",
                 floor: int = CURVE_FLOOR, mirror: Path | None = None,
                 limitations: Path | None = None, compare_history: bool = False,
@@ -1137,7 +1147,7 @@ def make_bundle(tags: list[str], roots: list[Path], *, memory_limit: str = "1.5G
         if n == 0 or compare_history:
             history[tag] = {"schema": SCHEMA, "tag": tag, **hist}
         ids |= rel_ids
-    bundle = {"schema": SCHEMA, "built": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    bundle = {"schema": SCHEMA, "built": build_time().strftime("%Y-%m-%dT%H:%M:%SZ"),
               "builder": {"kota_version": __version__, "kota_commit": kota_commit()},
               "releases": releases,
               "text": {"limitations": content.limitations(limitations),

@@ -19,6 +19,7 @@ Source: ``repo_mining/prepare_tf_viz.py:6,36-49`` (abridged)::
 files of a directory; pass it as ``total``. Without ``total`` the denominator is the sum
 of the kept units. Their code has no tie rule; holders sort by (units desc, holder asc).
 A node with ``total`` of 0 is skipped by their code; here it has no major owner.
+A holder has at least 1 unit: holders with 0 units are dropped before the count.
 
 Owner density (``subsystems.ipynb`` cell 4) uses both owner kinds::
 
@@ -35,7 +36,7 @@ MAJOR_SHARE = 0.5
 
 def _kept(units: Mapping[str, int], exclude: Iterable[str]) -> dict[str, int]:
     exclude = frozenset(exclude)
-    return {h: c for h, c in units.items() if h not in exclude}
+    return {h: c for h, c in units.items() if h not in exclude and c > 0}
 
 
 def major_owners(
