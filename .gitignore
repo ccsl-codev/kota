@@ -6,3 +6,9 @@ __pycache__/
 runs/
 cache/
 uv.lock.bak
+
+# devenv
+.devenv/
+.devenv.flake.nix
+devenv.lock.bak
+.direnv/
