@@ -92,6 +92,10 @@ def write(con, path, ddl, rows):
 
 @pytest.fixture
 def run(tmp_path):
+    return _run(tmp_path)
+
+
+def _run(tmp_path):
     con = duckdb.connect()
     units = write(con, tmp_path / "units.parquet",
                   "path VARCHAR, commit VARCHAR, author_name VARCHAR, author_email VARCHAR, "
@@ -155,6 +159,19 @@ def test_org_summary(run):
     assert [s[o]["subsystems_maintainers_list"] for o in ("corp", "other", INDEPENDENT)] == [2, 1, 1]
     assert [s[o]["doa_files"] for o in ("corp", "other", INDEPENDENT)] == [2, 1, 0]
     assert s[UNKNOWN]["tokens"] == 0 and s[UNKNOWN]["name"] is None
+
+
+def test_subsystem_counts_at_exactly_the_minimum_share(tmp_path, monkeypatch):
+    import kota.stages.orgs as orgs_stage
+
+    for share_min, corp in ((0.25, 2), (0.2500001, 1)):
+        monkeypatch.setattr(orgs_stage, "SHARE_MIN", share_min)
+        (tmp_path / str(share_min)).mkdir()
+        out, _ = _run(tmp_path / str(share_min))
+        s = read(out / "fake" / "org_summary.parquet", lambda r: r["org_id"])
+        assert s["corp"]["subsystems_maintainers_section"] == corp
+        assert s["other"]["subsystems_maintainers_section"] == 1
+        assert s[INDEPENDENT]["subsystems_maintainers_section"] == 1
 
 
 def test_firm_truck_factor_set(run):

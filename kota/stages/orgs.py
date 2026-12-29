@@ -8,7 +8,8 @@ affiliation adapter, under ``<out_root>/<affiliation>/``:
   ``organizations.parquet``. ``tokens`` are the surviving content units; ``share`` is over all
   kernel units, ``share_firm`` over the firm units (null for ``NON_FIRMS``). ``persons`` and
   ``files`` count the distinct persons and files of its units. ``subsystems_<rule>`` counts the
-  subsystems of ``SUMMARY_RULES`` where its ``share`` of the subsystem is >= ``SHARE_MIN``.
+  subsystems of ``SUMMARY_RULES`` where its ``share`` of the subsystem is >= ``SHARE_MIN``
+  (an exact test on the integer tokens).
   ``rank`` orders all holders by tokens, ``rank_firm`` the firms only. ``doa_files`` counts the
   files with units where it is a firm DOA author (``doa_experts``). ``firm_tf_order`` is its
   place in the removal order of the kernel's firm truck factor (``truck_factor`` with
@@ -45,6 +46,7 @@ from kota.adapters.base import (
 )
 from kota.adapters.subsystem import TopDirAdapter
 from kota.metrics.core import truck_factor
+from kota.metrics.exact import ratio
 from kota.stages.history import PACK_LIMIT, _unquote, doa_experts
 from kota.stages.measure import (
     _VIEW,
@@ -242,8 +244,10 @@ def _org_tables(con, keys: dict[str, str], affiliation: AffiliationAdapter, iden
             GROUP BY ALL)
         SELECT org_id, subsystem_rule, subsystem, is_firm, {ranked("subsystem_rule, subsystem")}, persons
         FROM g""")
+    sn, sd = ratio(SHARE_MIN)
     sub_cols = ", ".join(
-        f"count(*) FILTER (WHERE subsystem_rule = {_lit(r)} AND share >= {SHARE_MIN})::BIGINT AS {_col(r)}"
+        f"count(*) FILTER (WHERE subsystem_rule = {_lit(r)} AND sub_tokens > 0"
+        f" AND tokens * {sd} >= {sn} * sub_tokens)::BIGINT AS {_col(r)}"
         for r in SUMMARY_RULES if r in rules)
     sub_sel = ", ".join(f"coalesce(s.{_col(r)}, 0)::BIGINT AS {_col(r)}" for r in SUMMARY_RULES if r in rules)
     con.execute("""
@@ -261,7 +265,10 @@ def _org_tables(con, keys: dict[str, str], affiliation: AffiliationAdapter, iden
             SELECT i.org_id, coalesce(t.tokens, 0)::BIGINT AS tokens, coalesce(t.persons, 0)::BIGINT AS persons,
                    coalesce(t.files, 0)::BIGINT AS files, i.org_id NOT IN ({non_firms}) AS is_firm
             FROM ids i LEFT JOIN t USING (org_id)),
-        s AS (SELECT org_id{", " + sub_cols if sub_cols else ""} FROM kota_os GROUP BY 1),
+        s AS (SELECT org_id{", " + sub_cols if sub_cols else ""}
+              FROM (SELECT *, sum(tokens) OVER (PARTITION BY subsystem_rule, subsystem) AS sub_tokens
+                    FROM kota_os)
+              GROUP BY 1),
         r AS (SELECT org_id, is_firm, {ranked("")}, persons, files FROM g)
         SELECT {k}, r.org_id, o.name, o.kind, o.sna_sector AS sector, o.country,
                o.parent_company_id AS parent_id, r.is_firm, r.tokens, r.share, r.share_firm, r.persons,

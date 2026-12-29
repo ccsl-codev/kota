@@ -1,4 +1,5 @@
 import math
+from decimal import Decimal, localcontext
 
 import pytest
 
@@ -43,3 +44,43 @@ def test_file_authors_keeps_files_without_authors():
     out = file_authors({"a.c": {"p1": (1, 1)}, "b.c": {"org-a": (0, 1), UNKNOWN: (1, 99)}},
                        exclude=NON_FIRMS)
     assert out == {"a.c": {"p1"}, "b.c": set()}
+
+
+def _doa_dec(fa, dl, ac):
+    with localcontext() as ctx:
+        ctx.prec = 60
+        return (Decimal("3.293") + Decimal("1.098") * fa + Decimal("0.164") * dl
+                - Decimal("0.321") * Decimal(1 + ac).ln())
+
+
+def test_doa_absolute_limit_is_exact_where_the_float_score_is_rounded():
+    ac = 57110691746429
+    want = _doa_dec(0, 62, ac) >= Decimal("3.293")
+    assert (doa(0, 62, ac) >= ABSOLUTE_MIN) != want
+    assert authors({"a": (0, 62), "x": (0, ac)}, exclude={"x"}) == ({"a"} if want else set())
+
+
+def test_doa_absolute_limit_at_exactly_the_score():
+    assert authors({"a": (0, 55)}, m=12.313) == {"a"}
+    assert authors({"a": (1, 27)}, m=8.819) == {"a"}
+    assert authors({"a": (0, 55)}, m=12.3130001) == set()
+
+
+def test_doa_normalized_limit_is_exact_where_the_float_ratio_is_rounded():
+    k = 0.9381250557873881
+    assert _doa_dec(0, 4, 5) / _doa_dec(0, 5, 4) > Decimal(repr(k))
+    assert doa(0, 4, 5) / doa(0, 5, 4) == k
+    assert authors({"a": (0, 5), "b": (0, 4)}, k=k) == {"a", "b"}
+    assert authors({"a": (0, 5), "b": (0, 4)}, k=0.9381250557873882) == {"a"}
+
+
+def test_doa_normalized_limit_is_strict_at_exactly_the_limit():
+    assert authors({"a": (0, 3)}, k=1) == set()
+    assert authors({"a": (0, 3), "b": (0, 3)}, k=1) == set()
+    assert authors({"a": (0, 3), "b": (0, 3)}, k=0.999) == {"a", "b"}
+
+
+def test_file_authors_pass_the_limits():
+    assert file_authors({"f": {"a": (0, 55)}}, m=12.3130001) == {"f": set()}
+    assert file_authors({"f": {"a": (0, 55)}}, m=12.313) == {"f": {"a"}}
+    assert file_authors({"f": {"a": (0, 3)}}, k=1) == {"f": set()}

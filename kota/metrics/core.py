@@ -8,6 +8,9 @@ Ported from msr-code ``ctf/metrics.py`` and ``ctf/lorenz.py``; ties break by hol
 Expert rules: ``share`` (the default) makes a holder an expert of a file when it holds >= τ of
 the file's kept units; τ is the ``tau`` argument, with ``threshold`` as its older name. Another
 rule (``kota.metrics.doa``) passes its experts per file as ``experts``.
+
+Every limit (τ, ``orphan_share``, ``share``) is an exact ratio (``kota.metrics.exact``): the
+tests compare integer units and counts, never a float share.
 """
 
 from __future__ import annotations
@@ -17,6 +20,7 @@ import warnings
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Mapping
 
+from kota.metrics.exact import ratio
 from kota.metrics.owners import owner_counts
 
 FileHolders = Mapping[str, Mapping[str, int]]
@@ -74,7 +78,7 @@ def file_experts(
     largest holder is the expert if ``fallback_largest``; otherwise the file has no expert.
     A tie for the largest holder breaks by ``tie_break``.
     """
-    threshold = _tau(threshold, tau)
+    n, d = ratio(_tau(threshold, tau))
     exclude = frozenset(exclude)
     tie = _tie_key(file_holders, exclude, tie_break)
     experts = {}
@@ -83,7 +87,7 @@ def file_experts(
         total = sum(hc.values())
         if not total:
             continue
-        e = {h for h, c in hc.items() if c / total >= threshold}
+        e = {h for h, c in hc.items() if c * d >= n * total}
         if not e and fallback_largest:
             e = {max(sorted(hc), key=lambda h: (hc[h], *tie(h)))}
         experts[f] = e
@@ -134,7 +138,8 @@ def truck_factor(
     candidates = ({h for hc in file_holders.values() for h in hc} | set(holder_files)) - exclude
     orphaned = {f for f, s in alive.items() if not s}
     removed: list[str] = []
-    while candidates and len(orphaned) <= orphan_share * n_files:
+    on, od = ratio(orphan_share)
+    while candidates and len(orphaned) * od <= on * n_files:
         best = max(sorted(candidates), key=lambda h: (len(sole.get(h) or ()), *tie(h)))
         if not sole.get(best):
             best = max(sorted(candidates), key=lambda h: (
@@ -169,10 +174,11 @@ def elephant_factor(
     total = sum(vals)
     if not total:
         return 0
+    sn, sd = ratio(share)
     cum = 0
     for n, v in enumerate(vals, 1):
         cum += v
-        if cum >= share * total:
+        if cum * sd >= sn * total:
             return n
     return len(vals)
 

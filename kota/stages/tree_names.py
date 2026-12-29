@@ -34,6 +34,7 @@ from pathlib import Path
 import duckdb
 
 from kota.adapters.subsystem import NO_RECENT_PATCH, _dir_test, _Matcher, parse_maintainers
+from kota.metrics.exact import ratio
 from kota.stages.patchflow import MAINLINE, normalize_repo
 
 OUT = "patchflow-tree"
@@ -111,7 +112,8 @@ def name_trees(trees: dict[str, list[str]], maintainers: str, hand: dict[str, tu
                 cands[sid] = max(cands.get(sid, key), key)
             sid = max(cands, key=cands.get)
             share = count.get(sid, 0) / len(files) if files else 0.0
-            if share >= MIN_SHARE:
+            n, d = ratio(MIN_SHARE)
+            if files and count.get(sid, 0) * d >= n * len(files):
                 row.update(name=sections[sid].title, source="maintainers", section=sections[sid].title,
                            share=round(share, 4))
             else:

@@ -129,3 +129,21 @@ def test_build_and_site_labels(tmp_path):
                                                     "IIO SUBSYSTEM AND DRIVERS"]}}
     assert src.endswith("patchflow-tree/tree_names.parquet")
     assert tree_labels(con, tmp_path / "none", {"r": []}) == ({}, None)
+
+
+def test_a_section_at_exactly_the_minimum_share_gives_a_name():
+    files = ["drivers/media/firewire/x.c"] + [f"drivers/media/usb/{i}.c" for i in range(19)]
+    row = rows_by_tree({"$KORG/mchehab/linux-media:media": files})["$KORG/mchehab/linux-media:media"]
+    assert row["name"] == "FIREWIRE MEDIA DRIVERS" and row["share"] == 0.05
+    files.append("drivers/media/usb/x.c")
+    row = rows_by_tree({"$KORG/mchehab/linux-media:media": files})["$KORG/mchehab/linux-media:media"]
+    assert row["name"] is None and row["source"] == "none"
+
+
+def test_the_minimum_share_is_exact_for_a_limit_no_float_holds(monkeypatch):
+    from fractions import Fraction
+
+    monkeypatch.setattr(tn, "MIN_SHARE", Fraction(1, 3))
+    files = ["drivers/media/firewire/x.c", "drivers/media/usb/a.c", "drivers/media/usb/b.c"]
+    row = rows_by_tree({"$KORG/mchehab/linux-media:media": files})["$KORG/mchehab/linux-media:media"]
+    assert row["name"] == "FIREWIRE MEDIA DRIVERS"

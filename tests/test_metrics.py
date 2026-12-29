@@ -310,3 +310,206 @@ def test_external_experts_drop_excluded_holders_and_unkept_files():
     experts = {"a.c": {"org-a", "unknown"}, "b.c": {"unknown"}}
     assert truck_factor(files, exclude=NON_FIRMS, experts=experts) == (1, ["org-a"])
     assert summary(files, exclude=NON_FIRMS, experts=experts, expert_rule="x")["files"] == 1
+
+
+def test_exact_ratio_reads_a_float_as_its_decimal():
+    from fractions import Fraction
+
+    from kota.metrics.exact import ratio
+
+    assert ratio(0.05) == (1, 20)
+    assert ratio(0.7) == (7, 10)
+    assert ratio(0.5) == (1, 2)
+    assert ratio(Fraction(1, 3)) == (1, 3)
+    assert ratio(3) == (3, 1)
+    assert ratio(Fraction(-2, 4)) == (-1, 2)
+
+
+def _ids(units):
+    return {f"h{i:02d}": u for i, u in enumerate(units)}
+
+
+def test_major_owners_strict_does_not_pass_at_exactly_one_half():
+    from kota.metrics.owners import major_owners, owner_counts
+
+    units = _ids([46, 44, 39, 39, 27, 25, 25, 22, 21, 20, 17, 11])
+    assert sum(units.values()) == 2 * (46 + 44 + 39 + 39)
+    assert len(major_owners(units)) == 5
+    assert owner_counts(units)["major_owners"] == 5
+    assert owner_counts(units)["minor_owners"] == 7
+
+
+def test_major_owners_not_strict_stops_at_exactly_one_half():
+    from kota.metrics.owners import major_owners
+
+    units = _ids([36, 23, 22, 22, 21, 17, 12, 6, 3])
+    assert sum(units.values()) == 2 * (36 + 23 + 22)
+    assert len(major_owners(units, strict=False)) == 3
+    assert len(major_owners(units)) == 4
+
+
+def test_major_owners_at_one_half_of_two_equal_holders():
+    from kota.metrics.owners import major_owners
+
+    assert major_owners({"a": 1, "b": 1}) == ["a", "b"]
+    assert major_owners({"a": 1, "b": 1}, strict=False) == ["a"]
+    assert major_owners({"a": 2, "b": 1, "c": 1}) == ["a", "b"]
+    assert major_owners({"a": 2, "b": 1, "c": 1}, strict=False) == ["a"]
+
+
+def test_major_owners_with_a_total_above_the_units():
+    from kota.metrics.owners import major_owners
+
+    assert major_owners({"a": 5, "b": 5}, total=20) == ["a", "b"]
+    assert major_owners({"a": 5, "b": 5}, total=19) == ["a", "b"]
+    assert major_owners({"a": 10, "b": 5}, total=20, strict=False) == ["a"]
+    assert major_owners({"a": 10, "b": 5}, total=20) == ["a", "b"]
+
+
+def test_elephant_factor_compares_exact_integers_above_float_precision():
+    assert elephant_factor({"a": 2**53, "b": 2**53, "c": 1}) == 2
+    assert elephant_factor({"a": 2**53, "b": 2**53}) == 1
+
+
+def test_elephant_factor_at_an_exact_share():
+    assert elephant_factor({"a": 7, "b": 3}, share=0.7) == 1
+    assert elephant_factor({"a": 69, "b": 21}, share=0.7) == 1
+    assert elephant_factor({"a": 62, "b": 28}, share=0.7) == 2
+    from fractions import Fraction
+
+    assert elephant_factor({"a": 1, "b": 1, "c": 1}, share=Fraction(1, 3)) == 1
+    assert elephant_factor({"a": 1, "b": 1, "c": 1}, share=Fraction(2, 3)) == 2
+
+
+def test_file_experts_at_exactly_tau_and_just_below():
+    assert file_experts({"f": {"a": 1, "b": 19}}, tau=0.05)["f"] == {"a", "b"}
+    assert file_experts({"f": {"a": 1, "b": 20}}, tau=0.05)["f"] == {"b"}
+    assert file_experts({"f": {"a": 3, "b": 7}}, tau=0.3)["f"] == {"a", "b"}
+
+
+def test_file_experts_just_below_tau_beyond_float_precision():
+    k = 2**52
+    assert file_experts({"f": {"a": k, "b": 19 * k + 1}}, tau=0.05)["f"] == {"b"}
+    assert file_experts({"f": {"a": k, "b": 19 * k}}, tau=0.05)["f"] == {"a", "b"}
+
+
+def test_truck_factor_orphan_share_is_exact():
+    files = {f"f{i:02d}": {f"h{i:02d}": 1} for i in range(90)}
+    assert truck_factor(files, orphan_share=0.7)[0] == 64
+    assert truck_factor(files, orphan_share=0.5)[0] == 46
+    files10 = {f"f{i}": {f"h{i}": 1} for i in range(10)}
+    assert truck_factor(files10, orphan_share=0.3)[0] == 4
+
+
+def test_sign_minus_logs_without_a_logarithm_is_the_sign_of_r():
+    from fractions import Fraction
+
+    from kota.metrics.exact import sign_minus_logs
+
+    assert sign_minus_logs(0, []) == 0
+    assert sign_minus_logs(Fraction(-5, 7), [(3, 1)]) == -1
+    assert sign_minus_logs(Fraction(1, 10**30), [(0, 7), (2, 1)]) == 1
+
+
+def test_sign_minus_logs_finds_exact_zeros():
+    from fractions import Fraction
+
+    from kota.metrics.exact import sign_minus_logs
+
+    assert sign_minus_logs(0, [(Fraction(1, 3), 27), (-1, 3)]) == 0
+    assert sign_minus_logs(0, [(4, 8), (-3, 16)]) == 0
+    assert sign_minus_logs(0, [(1, 6), (-1, 2), (-1, 3)]) == 0
+    assert sign_minus_logs(0, [(1, Fraction(4, 9)), (-2, Fraction(2, 3))]) == 0
+    assert sign_minus_logs(0, [(Fraction(3, 4), 16), (-1, 8)]) == 0
+    assert sign_minus_logs(0, [(Fraction(10**17 + 1, 10**17), 2), (-1, 2)]) == -1
+    assert sign_minus_logs(0, [(1, Fraction(9, 4)), (2, Fraction(2, 3))]) == 0
+    assert sign_minus_logs(0, [(1, Fraction(8, 27)), (-3, Fraction(2, 3))]) == 0
+    assert sign_minus_logs(0, [(Fraction(1, 3), 27), (-1, 3 + Fraction(1, 10**30))]) == 1
+    assert sign_minus_logs(0, [(Fraction(1, 3), 27), (-1, 3 - Fraction(1, 10**30))]) == -1
+    assert sign_minus_logs(Fraction(1, 10**40), [(4, 8), (-3, 16)]) == 1
+    assert sign_minus_logs(-Fraction(1, 10**40), [(4, 8), (-3, 16)]) == -1
+
+
+def test_sign_minus_logs_near_one_and_for_large_arguments():
+    from fractions import Fraction
+
+    from kota.metrics.exact import sign_minus_logs
+
+    eps = Fraction(1, 10**20)
+    assert sign_minus_logs(eps, [(1, 1 + eps)]) == 1
+    assert sign_minus_logs(eps - eps**2 / 2, [(1, 1 + eps)]) == -1
+    assert sign_minus_logs(0, [(1, 1 + eps)]) == -1
+    assert sign_minus_logs(0, [(1, 1 - eps)]) == 1
+    ln2 = "0.69314718055994530941723212145817656807550013436025"
+    assert sign_minus_logs(Fraction(ln2[:-1]), [(1, 2)]) == -1
+    assert sign_minus_logs(Fraction(ln2[:-1]) + Fraction(1, 10**49), [(1, 2)]) == 1
+    ln10_100 = Fraction("230.25850929940456840179914546843642076011014886287")
+    assert sign_minus_logs(ln10_100, [(1, 10**100)]) == -1
+    assert sign_minus_logs(ln10_100 + Fraction(1, 10**47), [(1, 10**100)]) == 1
+    assert sign_minus_logs(-ln10_100, [(-1, 10**100)]) == 1
+    assert sign_minus_logs(0, [(1, 2**10), (-1, 1025)]) == 1
+
+
+def test_sign_minus_logs_needs_positive_arguments():
+    from kota.metrics.exact import sign_minus_logs
+
+    with pytest.raises(ValueError, match="ln needs x > 0"):
+        sign_minus_logs(1, [(1, 0)])
+    with pytest.raises(ValueError, match="ln needs x > 0"):
+        sign_minus_logs(1, [(1, -2)])
+    with pytest.raises(ValueError, match="ln needs x > 0"):
+        sign_minus_logs(1, [(0, 0)])
+
+
+def test_ln_bounds_hold_and_are_tight():
+    from decimal import Decimal, localcontext
+
+    from kota.metrics.exact import _ln_int_bounds
+
+    raw = _ln_int_bounds.__wrapped__
+    with localcontext() as ctx:
+        ctx.prec = 120
+        for n in [2, 3, 5, 10, 1000, 2**61 - 1, 2**64, 10**30 + 7]:
+            lo, hi = raw(n, 300)
+            assert (lo, hi) == _ln_int_bounds(n, 300)
+            v = Decimal(n).ln() * Decimal(2) ** 300
+            assert lo <= v <= hi and hi - lo <= 2
+    assert raw(1, 64) == (0, 0)
+    with pytest.raises(ValueError):
+        raw(0, 64)
+
+
+def test_atanh_bounds_hold_and_are_tight():
+    from decimal import Decimal, localcontext
+    from fractions import Fraction
+
+    from kota.metrics.exact import _atanh_bounds
+
+    assert _atanh_bounds(Fraction(0), 64) == (0, 0)
+    with localcontext() as ctx:
+        ctx.prec = 80
+        for z in [Fraction(1, 3), Fraction(1, 5), Fraction(1, 1000), Fraction(7, 22)]:
+            lo, hi = _atanh_bounds(z, 200)
+            d = Decimal(z.numerator) / Decimal(z.denominator)
+            v = ((1 + d) / (1 - d)).ln() / 2
+            assert Decimal(lo.numerator) / lo.denominator <= v <= Decimal(hi.numerator) / hi.denominator
+            assert 0 < hi - lo <= Fraction(1, 2**200)
+
+
+def test_coprime_base_splits_shared_factors():
+    from math import gcd, prod
+
+    from kota.metrics.exact import _coprime_base
+
+    vals = [12, 18, 1, 35, 49, 10]
+    base = _coprime_base(vals)
+    assert sorted(base) == [2, 3, 5, 7]
+    assert all(gcd(a, b) == 1 for i, a in enumerate(base) for b in base[i + 1:])
+    for v in vals:
+        for b in base:
+            while v % b == 0:
+                v //= b
+        assert v == 1
+    assert sorted(_coprime_base([6, 10, 15])) == [2, 3, 5]
+    assert _coprime_base([1, 1]) == []
+    assert prod(_coprime_base([2**5])) == 2**5

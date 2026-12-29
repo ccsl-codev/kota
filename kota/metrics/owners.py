@@ -20,6 +20,8 @@ files of a directory; pass it as ``total``. Without ``total`` the denominator is
 of the kept units. Their code has no tie rule; holders sort by (units desc, holder asc).
 A node with ``total`` of 0 is skipped by their code; here it has no major owner.
 A holder has at least 1 unit: holders with 0 units are dropped before the count.
+Change: their code adds float shares; here the test is exact, on the integer units
+(``2 * cum > total`` for 50%), so a share of exactly 1/2 never passes by a rounding error.
 
 Owner density (``subsystems.ipynb`` cell 4) uses both owner kinds::
 
@@ -30,6 +32,8 @@ Owner density (``subsystems.ipynb`` cell 4) uses both owner kinds::
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
+
+from kota.metrics.exact import ratio
 
 MAJOR_SHARE = 0.5
 
@@ -55,12 +59,13 @@ def major_owners(
         total = sum(kept.values())
     if total <= 0:
         return []
+    n, d = ratio(MAJOR_SHARE)
     owners = []
-    acc = 0.0
+    cum = 0
     for h in sorted(kept, key=lambda h: (-kept[h], h)):
-        acc += kept[h] / total
+        cum += kept[h]
         owners.append(h)
-        if acc > MAJOR_SHARE or (not strict and acc >= MAJOR_SHARE):
+        if cum * d > n * total or (not strict and cum * d >= n * total):
             break
     return owners
 

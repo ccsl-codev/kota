@@ -278,8 +278,8 @@
     const shares = ranked.map(([, u]) => u / (tot || 1));
     const hhi = tot && !noFirm ? sum(shares.map((s) => s * s)) : null;
     const cr = (k) => (tot ? sum(shares.slice(0, k)) : null);
-    let half = 0, ef = 0;
-    for (const s of shares) { if (half >= 0.5) break; half += s; ef++; }
+    let cum = 0, ef = 0;
+    for (const [, u] of ranked) { if (2 * cum >= tot) break; cum += u; ef++; }
     const pseudo = {};
     for (const [k] of PSEUDO) pseudo[k] = units ? sum(list.map((r) => (r[k] || 0) * r.units)) / units : null;
     const out = { n: list.length, total: present().size, units, files, fUnits, coverage: units ? fUnits / units : null,
