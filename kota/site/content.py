@@ -131,3 +131,148 @@ def limitations(path: Path | None = None) -> list[dict]:
         if items:
             return items
     return [{"n": i, "group": g, "title": t, "text": x} for i, (g, t, x) in enumerate(LIMITATIONS, 1)]
+
+
+ADELMAN_1969 = ('M. A. Adelman, "Comment on the \'H\' Concentration Measure as a Numbers-Equivalent", '
+                "The Review of Economics and Statistics 51(1), 1969, p. 99, doi:10.2307/1926955")
+
+MEANINGS = {
+    "units": "The units of the subsystem at the release tag. On the firm layer, the firm units: the "
+             "units of the pseudo holders are left out.",
+    "holders": "The persons or firms that hold at least 1 unit of the subsystem. Holders with 0 units "
+               "are dropped: they are not counted in any measure.",
+    "tf": "The truck factor is the number of holders that KOTA removes, one by one, until more than "
+          "half of the files have no expert. Each step removes the holder who is the only expert of the "
+          "most files; when no holder is the only expert of a file, the expert of the most files. A "
+          "higher value means that more holders are removed before more than half of the "
+          "files have no expert.",
+    "ef": "The fewest holders, largest first, whose units together reach at least 50% of the kept "
+          "units. On the person layer it is the Pony Factor; on the firm layer it is the Elephant "
+          "Factor. A higher value means that more holders together hold half of the units.",
+    "major": "The fewest holders, largest first, whose units together are strictly more than 50% of "
+             "the kept units. On an exact half it is 1 more than the Pony Factor or the Elephant Factor.",
+    "hhi": "The Herfindahl-Hirschman index (HHI) is the sum of the squared unit shares of the holders. "
+           "It is 1 when one holder has all units and goes toward 0 when many holders have small shares. "
+           "N holders with equal shares give HHI = 1/N. A higher value means fewer equal holders.",
+    "eff": "Effective holders = 1 / HHI: the number of holders with equal shares that give the same "
+           "HHI (the numbers-equivalent of the HHI, " + ADELMAN_1969 + "). The value is from 1 to the "
+           "number of holders. It is equal to the number of holders only when all shares are equal. "
+           "A higher value means more equal holders.",
+    "gini": "The Gini coefficient compares the units of each holder with the units of each other holder. "
+            "It is 0 when all holders have the same units. With n holders (2 or more) it stays below "
+            "(n - 1)/n and comes near that value when one holder has nearly all units. Two equal holders and 1,000 equal holders both give 0.",
+    "cr1": "CR1 is the share of the kept units that the largest holder holds.",
+    "cr4": "CR4 is the share of the kept units that the 4 largest holders hold together. With 4 holders "
+           "or fewer it is 100%.",
+    "cr10": "CR10 is the share of the kept units that the 10 largest holders hold together. With 10 "
+            "holders or fewer it is 100%.",
+    "coverage": "Firm coverage is the share of the units of the subsystem that firms hold: firm units / all "
+                "units. The pseudo holders (independent, free-provider, unknown, pre-git-import) are not firms, "
+                "so their units are not firm units. Firm coverage tells how much of the code the firm-layer "
+                "measures count. It does not tell how the units spread over the firms.",
+    "ratio": "The ratio is person-TF / firm-TF. It is empty when firm-TF is 0. It is 1 when person-TF and "
+             "firm-TF are equal. A higher value means that more persons than firms are removed before more "
+             "than half of the files have no expert.",
+    "log2_ratio": "The log2 ratio is log2(person-TF / firm-TF). It is 0 when person-TF = firm-TF, 1 when "
+                  "person-TF is 2 times firm-TF, and below 0 when person-TF < firm-TF. It is empty when "
+                  "person-TF or firm-TF is 0. It has the same order as the ratio.",
+    "reversed": "Reversed means person-TF < firm-TF: fewer persons than firms are removed before more than "
+                "half of the files have no expert. It is a yes or no value, so it has no position.",
+    "alltime": "All-time values count every token that was ever added to the code and reached the mainline, "
+               "alive or deleted at the tag. Surviving values count the tokens alive at the tag. Both come "
+               "from the full token history, with the same measures as the other pages.",
+    "tokens": "Tokens ever added, alive at the tag and deleted: counts of tokens of the full token history. "
+              "Deleted share = deleted tokens / tokens ever added.",
+    "self_deletion": "Self-deletion: of the removed tokens of firm code, the share that the same firm removed "
+                     "(same firm / firm code). Removed by their author: the share of the removed tokens that the "
+                     "person who added them removed.",
+    "fate": "Fate of the code of a group of holders: of the tokens that the group added, the shares that are "
+            "alive, removed by the same firm, removed by another firm, removed by a non-firm, and removed with "
+            "no known remover. Leavers have no commit in the months before the tag; active holders have one.",
+    "slice": "An age slice holds the surviving units whose author time is in one period. The measures of a "
+             "slice use the units of that slice only, with the same definitions as for the whole subsystem.",
+    "slice_share": "Share of a slice: the units of the slice / all units of the subsystem.",
+    "top_firm_share": "Share of the largest firm: the units (or commits, or trailers) of the firm with the most "
+                      "/ those of all firms. It is CR1 on the firm layer for that count.",
+    "commits": "Commits: the commits of the year that change at least one file of the subsystem, merges "
+               "left out.",
+    "active": "Active holders: the persons or firms with at least 1 commit in the year that changes a file of "
+              "the subsystem.",
+    "top1_commits": "Share of the top firm: the commits of the firm with the most commits in the year / the "
+                    "commits of all firms in the year (pseudo holders left out). It is CR1 on commits.",
+    "trailers": "Trailers: the count of trailer lines of one kind (for example Reviewed-by) in the commits "
+                "of the subsystem.",
+    "trailer_ef": "Persons or firms with 50%: the fewest holders, largest first, whose trailers together "
+                  "reach at least 50% of the trailers. It is the Pony Factor or the Elephant Factor on trailers.",
+    "self_review": "Self-review share = same firm / firm pairs. Firm pairs are the trailers where the "
+                   "reviewer and the author both map to a firm and the reviewer is not the author.",
+    "pf_folder": "The PF of a folder is the Pony Factor (persons) or the Elephant Factor (firms) of the units "
+                 "of all files below the folder: the fewest holders whose units reach at least 50% of them.",
+    "patches": "Patches: the non-merge commits of the release window that change at least one file of the "
+               "subsystem.",
+    "trees": "Trees: the git trees that carried the patches of the subsystem into the mainline. The hop "
+             "\"applied\" takes the tree that applied the patch; the hop \"top\" takes the tree that sent it "
+             "to the mainline.",
+    "top_tree_share": "Top tree share: the patches that the tree with the most patches carried / all patches "
+                      "of the subsystem.",
+    "owner_holders": "Holders of a patch flow row: the owners of the trees that carried the patches (persons, "
+                     "or their firms on the firm layer). The truck factor, the Elephant Factor, the HHI, the "
+                     "effective holders and the top share of the row use the patches of each owner as units.",
+    "alignment": "Overlap, cosine, top match, code share of owner firms and owner share of code firms compare "
+                 "the firm shares of the code with the firm shares of the tree owners. Overlap is the sum of "
+                 "the smaller of the two shares of each firm; cosine is the cosine of the two share vectors; "
+                 "top match is yes when the largest firm is the same for both.",
+    "same_firm_share": "Same-firm share: the patches whose author firm is the owner firm of the tree they "
+                       "flowed out by / the patches with a firm owner (the base).",
+    "top10_share": "Share of the 10 largest: the count (changesets, lines or trailers) of the 10 firms or the "
+                   "10 persons with the most / the whole count. For firms the pseudo holders are not among the 10, "
+                   "but their count is in the whole count. It is CR10 on that count.",
+}
+
+MEANING_NAMES = {
+    "units": "units", "holders": "holders", "tf": "truck factor (TF)", "ef": "Pony Factor / Elephant Factor",
+    "major": "major owners", "hhi": "HHI", "eff": "effective holders (1/HHI)", "gini": "Gini",
+    "cr1": "CR1", "cr4": "CR4", "cr10": "CR10", "coverage": "firm coverage", "ratio": "ratio",
+    "log2_ratio": "log2 ratio", "reversed": "reversed", "alltime": "all-time and surviving",
+    "tokens": "tokens added, alive, deleted", "self_deletion": "self-deletion and removal by the author",
+    "fate": "fate of the code", "slice": "age slice", "slice_share": "share of a slice",
+    "top_firm_share": "share of the largest firm", "commits": "commits", "active": "active holders",
+    "top1_commits": "share of the top firm (commits)", "trailers": "trailers",
+    "trailer_ef": "persons or firms with 50%", "self_review": "self-review share", "pf_folder": "PF of a folder",
+    "patches": "patches", "trees": "trees and hops", "top_tree_share": "top tree share",
+    "owner_holders": "holders of a patch flow row", "alignment": "overlap, cosine and top match",
+    "same_firm_share": "same-firm share", "top10_share": "share of the 10 largest",
+}
+
+POSITION = ("Position: rank r of n compares the value of the subsystem with the values of all subsystems "
+            "of the same subsystem rule, release, attribution, identity, affiliation, unit filter and "
+            "layer, not only the included ones. Rank 1 holds the highest value. Subsystems with the same "
+            "value share one rank (a tie), and the next rank skips the shared places. Percentile = "
+            "(subsystems with a lower value + half of the subsystems with the same value) / n. The "
+            "comparisons use exact values (integers, and fractions of integer units), not rounded "
+            "decimals. The positions that the page computes (the truck factor of another expert rule, the "
+            "ratio, and the measures of the History and patch flow tables) compare integers or fractions "
+            "of integers in the same way. A subsystem with no holder on a layer has no position on that layer. The position "
+            "states an order only; KOTA sets no limit on it.")
+
+EQUAL_HOLDERS = ("Equal-holders unit: \"behaves like N equal holders\" means that N holders with equal "
+                 "shares give the same HHI as the real holders (N = 1 / HHI, effective holders). N is "
+                 "not a count of persons or firms; the counts are in the row \"holders\".")
+
+HOLDER_RULE = "A holder has at least 1 unit. Holders with 0 units are dropped from the counts and from every measure."
+
+KERNEL_POSITION = ("Kernel-wide values have no position. A position compares the value of one subsystem with "
+                   "the values of the other subsystems of the rule; the kernel-wide row is one value, not a "
+                   "member of that population.")
+
+SELECTION_POSITION = ("The values of the selection have no position. They come from the units of the included "
+                      "subsystems summed together, so they are one value, not the value of one subsystem "
+                      "among the others.")
+
+DECIMAL_ONLY = ("Some values have no position: the run tables hold them as rounded decimals only, with no "
+                "integer counts to compute them from. KOTA does not order rounded decimals, so it shows no "
+                "rank for them.")
+
+FOLDER_POSITION = ("Position of a folder: rank r of n compares the value of the folder with the values of all "
+                   "folders of the tree table at the same depth. A folder is not a subsystem of a rule, so the "
+                   "page compares folders with folders. Rank 1 holds the highest value; ties share a rank.")

@@ -50,23 +50,61 @@
     ['Gini', 'p_gini', 'f_gini', (x) => fNum(x, 3)],
     ['holders', 'p_holders', 'f_holders', fInt],
   ];
-  function atMeasureTable(s) {
-    const rows = AT_MEASURES.map(([label, p, f, fmt]) => ({ label, pa: s['a_' + p], ps: s['s_' + p], fa: s['a_' + f], fs: s['s_' + f], fmt }));
-    rows.push({ label: 'ratio (firm-TF / person-TF)', fa: s.a_f_ratio, fs: s.s_f_ratio, fmt: (x) => fNum(x, 3) });
-    rows.push({ label: 'log2 ratio', fa: s.a_f_log2, fs: s.s_f_log2, fmt: (x) => fSigned(x, 2) });
+  // The position of column c of the all-time row s among all subsystems of the rule table t, from
+  // the exact ranks rk_<c> of alltime.py (the kernel row and the deleted paths have none).
+  const ATPOS = new WeakMap();
+  function atPos(t, s, c) {
+    const rk = s && s['rk_' + c];
+    if (!t || !isNum(rk)) return null;
+    let st = ATPOS.get(t);
+    if (!st) { st = {}; ATPOS.set(t, st); }
+    if (!st[c]) {
+      const eq = new Map();
+      let n = 0;
+      for (const v of t.subs['rk_' + c] || []) if (isNum(v)) { n++; eq.set(v, (eq.get(v) || 0) + 1); }
+      st[c] = { n, eq };
+    }
+    const { n, eq } = st[c], equal = eq.get(rk), lower = n - (rk - 1) - equal;
+    return { rank: rk, n, lower, equal, pct: (2 * lower + equal) / (2 * n) };
+  }
+  function atMeasureTable(s, t) {
+    const rows = AT_MEASURES.map(([label, p, f, fmt]) => ({ label, pa: 'a_' + p, ps: 's_' + p, fa: 'a_' + f, fs: 's_' + f, fmt }));
+    rows.push({ label: 'ratio (person-TF / firm-TF)', fa: 'a_f_ratio', fs: 's_f_ratio', fmt: (x) => fNum(x, 3) });
+    rows.push({ label: 'log2 ratio', fa: 'a_f_log2', fs: 's_f_log2', fmt: (x) => fSigned(x, 2) });
     const rev = (w) => (isNum(s[w + '_p_tf']) && isNum(s[w + '_f_tf']) ? (s[w + '_p_tf'] < s[w + '_f_tf'] ? 'yes' : 'no') : '–');
-    rows.push({ label: 'reversed (person-TF < firm-TF)', fa: rev('a'), fs: rev('s'), fmt: (x) => x });
-    const c = (k) => ({ key: k, num: true, cell: (r) => (r[k] === undefined ? '' : r.fmt(r[k])) });
+    rows.push({ label: 'reversed (person-TF < firm-TF)', fa: '_rev_a', fs: '_rev_s', fmt: (x) => x, rev: true });
+    const c = (k) => ({ key: k, num: true, cell: (r) => (r[k] === undefined ? '' : r.rev ? rev(r[k].slice(-1)) : withPos(r.fmt(s[r[k]]), atPos(t, s, r[k]))) });
     return table([{ key: 'label', label: 'measure' },
       Object.assign(c('pa'), { label: 'persons, all-time' }), Object.assign(c('ps'), { label: 'persons, surviving' }),
       Object.assign(c('fa'), { label: 'firms, all-time' }), Object.assign(c('fs'), { label: 'firms, surviving' })], rows);
   }
-  function atTiles(s, sd) {
+  const atEqual = (s, label) => el('p', { class: 'equal-holders' }, `Equal-holders unit, ${label}: all-time, the person layer ${equalHolders(s.a_p_eff, 'persons')} and the firm layer ${equalHolders(s.a_f_eff, 'firms')}; ` +
+    `surviving, the person layer ${equalHolders(s.s_p_eff, 'persons')} and the firm layer ${equalHolders(s.s_f_eff, 'firms')}.`);
+  const AT_MEANINGS = ['alltime', 'tokens', 'self_deletion', 'fate', 'holders', 'tf', 'ef', 'hhi', 'eff', 'gini', 'ratio', 'log2_ratio', 'reversed'];
+  // Exact positions of the shares of the tiles among all subsystems of the rule table t (i >= 0):
+  // deleted / added, same firm / firm code, same person / removed.
+  const ATSHARE = new WeakMap();
+  function atSharePos(t, i) {
+    if (!t || !(i >= 0)) return {};
+    if (!ATSHARE.has(t)) {
+      const pos = (tab, fn) => {
+        const js = tab.i.map((x, j) => j).filter((j) => tab.i[j] >= 0);
+        const ps = exactPositions(js.map((j) => fn(tab, j)));
+        return new Map(js.map((j, k) => [tab.i[j], ps[k]]));
+      };
+      ATSHARE.set(t, { ds: pos(t.subs, (a, j) => frac(a.deleted[j], a.added[j])),
+        sf: pos(t.selfdel, (a, j) => frac(a.same_firm[j], a.firm_code[j])), sp: pos(t.selfdel, (a, j) => frac(a.same_person[j], a.removed[j])) });
+    }
+    const m = ATSHARE.get(t);
+    return { ds: m.ds.get(i), sf: m.sf.get(i), sp: m.sp.get(i) };
+  }
+  function atTiles(s, sd, t) {
+    const p = atSharePos(t, s.i);
     return el('div', { class: 'tiles' },
       tile(fBig(s.added), 'tokens ever added'), tile(fBig(s.alive), 'tokens alive at the tag'),
-      tile(fBig(s.deleted), 'tokens deleted'), tile(fPct(s.added ? s.deleted / s.added : null), 'deleted share'),
-      sd ? tile(fPct(sd.same_firm_share), 'firm code removed by the same firm') : null,
-      sd ? tile(fPct(sd.removed ? sd.same_person / sd.removed : null), 'removed tokens removed by their author') : null);
+      tile(fBig(s.deleted), 'tokens deleted'), tile(fPct(s.added ? s.deleted / s.added : null), withPos('deleted share', p.ds)),
+      sd ? tile(fPct(sd.same_firm_share), withPos('firm code removed by the same firm', p.sf)) : null,
+      sd ? tile(fPct(sd.removed ? sd.same_person / sd.removed : null), withPos('removed tokens removed by their author', p.sp)) : null);
   }
   function atMatrix(rel, t, i) {
     const j = t.mats.i.indexOf(i);
@@ -98,16 +136,28 @@
       FATE_PARTS.map(([k, l, v]) => el('span', { style: `width:${((r[k] || 0) * 100).toFixed(2)}%;background:${css(v)}`, title: `${l}: ${fPct(r[k])}` })));
   }
   const fateLegend = () => el('div', { class: 'legend' }, FATE_PARTS.map(([, l, v]) => el('span', null, el('span', { class: 'sw', style: `background:${css(v)}` }), l)));
+  // The position of fate share k of row i among all subsystems of the rule with a row of the same
+  // layer and group, from the exact ranks rk_<k> of alltime.py (the kernel row has none). A rank is
+  // an integer; its negative orders the rows in the same way, rank 1 first.
+  const FATEPOS = new WeakMap();
+  function fatePos(tab, i, k) {
+    if (!tab || !(i >= 0) || !tab['rk_' + k]) return null;
+    let st = FATEPOS.get(tab);
+    if (!st) { st = {}; FATEPOS.set(tab, st); }
+    if (!st[k]) st[k] = exactPositions(tab['rk_' + k].map((v) => (isNum(v) ? -v : null)));
+    const j = tab.i.indexOf(i);
+    return j < 0 ? null : st[k][j];
+  }
   function atFate(t, i) {
     const rows = [];
     for (const layer of ['person', 'firm']) for (const g of ['leaver', 'active']) {
-      const r = atRow(t.fate[`${layer}|${g}`], i);
-      if (r) rows.push(Object.assign(r, { who: `${layer === 'person' ? 'persons' : 'firms'}, ${g === 'leaver' ? 'leavers' : 'active'}` }));
+      const tab = t.fate[`${layer}|${g}`], r = atRow(tab, i);
+      if (r) rows.push(Object.assign(r, { _tab: tab, who: `${layer === 'person' ? 'persons' : 'firms'}, ${g === 'leaver' ? 'leavers' : 'active'}` }));
     }
     if (!rows.length) return el('p', { class: 'caption', text: 'No fate rows for this code.' });
     return el('div', null, fateLegend(), table([{ key: 'who', label: 'group' }, { key: 'h', label: 'holders', num: true, fmt: fInt },
       { key: 'u', label: 'tokens added', num: true, fmt: fBig }, { key: 'bar', label: 'fate of the tokens', cell: fateBar },
-      ...FATE_PARTS.map(([k, l]) => ({ key: k, label: l, num: true, fmt: (x) => fPct(x) }))], rows));
+      ...FATE_PARTS.map(([k, l]) => ({ key: k, label: l, num: true, cell: (x) => withPos(fPct(x[k]), fatePos(x._tab, i, k)) }))], rows));
   }
   function atHolders(rel, h, key, firms) {
     const t = h[key];
@@ -136,14 +186,21 @@
       rows.push(o);
     }
     rows.sort((a, b) => (b.added || 0) - (a.added || 0) || a.name.localeCompare(b.name));
+    const shown = rows.slice(0, tableLimit);
+    const pc = (key, label, fmt) => ({ key, label, num: true, cell: (r) => withPos(fmt(r[key]), atPos(t, r, key)) });
     return el('div', null, table([{ key: 'name', label: 'subsystem', cell: (r) => subLink(r.name) },
       { key: 'added', label: 'tokens added', num: true, fmt: fBig }, { key: 'alive', label: 'alive', num: true, fmt: fBig },
       { key: 'ds', label: 'deleted share', num: true, fmt: (x) => fPct(x) },
-      { key: 'a_p_tf', label: 'person-TF all-time', num: true, fmt: fInt }, { key: 's_p_tf', label: 'person-TF surviving', num: true, fmt: fInt },
-      { key: 'a_f_tf', label: 'firm-TF all-time', num: true, fmt: fInt }, { key: 's_f_tf', label: 'firm-TF surviving', num: true, fmt: fInt },
-      { key: 'a_f_log2', label: 'log2 ratio all-time', num: true, fmt: (x) => fSigned(x, 2) },
-      { key: 's_f_log2', label: 'log2 ratio surviving', num: true, fmt: (x) => fSigned(x, 2) }], rows.slice(0, 50)),
-    el('p', { class: 'caption', text: `The ${fInt(Math.min(50, rows.length))} subsystems of the selection with the most tokens ever added (${fInt(rows.length)} with all-time rows).` }));
+      pc('a_p_tf', 'person-TF all-time', fInt), pc('s_p_tf', 'person-TF surviving', fInt),
+      pc('a_f_tf', 'firm-TF all-time', fInt), pc('s_f_tf', 'firm-TF surviving', fInt),
+      pc('a_p_pony', 'Pony Factor all-time', fInt), pc('s_p_pony', 'Pony Factor surviving', fInt),
+      pc('a_f_ef', 'Elephant Factor all-time', fInt), pc('s_f_ef', 'Elephant Factor surviving', fInt),
+      pc('a_f_hhi', 'firm HHI all-time', (x) => fNum(x, 3)), pc('s_f_hhi', 'firm HHI surviving', (x) => fNum(x, 3)),
+      { key: 'a_f_eff', label: 'equal-holders unit, firms, all-time', cls: 'small', cell: (r) => withPos(equalHolders(r.a_f_eff, 'firms'), atPos(t, r, 'a_f_eff')) },
+      { key: 's_f_eff', label: 'equal-holders unit, firms, surviving', cls: 'small', cell: (r) => withPos(equalHolders(r.s_f_eff, 'firms'), atPos(t, r, 's_f_eff')) },
+      pc('a_f_log2', 'log2 ratio all-time', (x) => fSigned(x, 2)), pc('s_f_log2', 'log2 ratio surviving', (x) => fSigned(x, 2))], shown),
+    el('p', { class: 'caption', text: `${shown.length < rows.length ? `The ${fInt(shown.length)} subsystems` : `All ${fInt(rows.length)} subsystems`} of the selection with the most tokens ever added (${fInt(rows.length)} with all-time rows). The position under a value compares it with the all-time rows of all subsystems of the rule, not only the included ones; the row of the deleted paths is not in that population. The subsystem page shows all measures of one subsystem with their positions.` }),
+    rows.length > shown.length ? el('p', { class: 'more' }, el('button', { type: 'button', onclick: () => { tableLimit += 200; render(); } }, `Show 200 more (${fInt(rows.length - shown.length)} not shown)`)) : null);
   }
 
   // ---- method text (neutral reference text) ----
@@ -157,7 +214,7 @@
       `Subsystem of a path. A path that holds alive tokens at the tag gets the subsystems of the rule. A deleted path gets the subsystems of its nearest parent folder that holds a path at the tag: the set of subsystems that most paths under that folder have. A path with no such folder goes to "(deleted path)". Under ${x.rule}: ${fInt(ps.tag)} paths at the tag, ${fInt(ps.folder)} deleted paths placed by a folder, ${fInt(ps.none)} with no folder.`,
       `Holders. Persons and firms are as in the measure stage (${x.a.identity}, ${x.aff}). The firm is the firm of the author at that commit. Non-firms (independent, free-provider, unknown, pre-git-import) are rows of their own; they are not firms in the firm measures and they are never a "same firm" remover.`,
       `Leavers. A leaver is a holder with no commit in the ${months} months before the tag (cutoff ${(x.at.meta.leaver_cutoff || '').slice(0, 10)}). A holder with no valid author date is neither a leaver nor active. Bad author dates stay in all counts; they never count as a last commit (limit 4).`,
-      `Measures. The all-time values use every token ever added; the surviving values use the tokens alive at the tag. Both use the share rule with τ = ${x.a.tau} (${x.a.expert_rule}). The ratio is firm-TF / person-TF; the log2 ratio is its base-2 logarithm; reversed means person-TF < firm-TF.`,
+      `Measures. The all-time values use every token ever added; the surviving values use the tokens alive at the tag. Both use the share rule with τ = ${x.a.tau} (${x.a.expert_rule}). The ratio is person-TF / firm-TF; the log2 ratio is its base-2 logarithm; reversed means person-TF < firm-TF.`,
       'Limits. Code from before 2005 belongs to the first git commit and so to pre-git-import on the firm layer (limit 1). The organization database gives every kernel.org address to the Linux Foundation; this makes the Linux Foundation numbers large (limit 15). The stored text of 4,979 tokens is wrong in the full history; counts are not affected (limit 16).',
     ];
   }
@@ -177,11 +234,12 @@
       .flatMap(([id, t], k) => [k ? ' · ' : '', el('a', { href: '#' + makeHash() , onclick: (e) => { e.preventDefault(); document.getElementById(id).scrollIntoView(); } }, t)])));
     atAdd(root, el('h2', { id: 'at-alive', text: 'All-time and surviving code' }), atTiles(s, sd),
       del ? el('p', { class: 'caption', text: `${fBig(del.added)} tokens were added in paths that have no subsystem under ${x.rule} ("(deleted path)").` }) : null,
-      el('h3', { text: 'KOTA measures, kernel-wide' }), atMeasureTable(s),
+      el('h3', { text: 'KOTA measures, kernel-wide' }), atMeasureTable(s, x.t), atEqual(s, 'kernel-wide'), kernelNote(),
       el('h3', { text: 'Subsystems of the selection' }), atSubsTable(rel, x.t),
       el('h3', { text: 'Largest firms by tokens ever added' }), atHolders(rel, h, 'firm_top', true),
       el('h3', { text: 'Largest persons by tokens ever added' }), atHolders(rel, h, 'person_top', false),
-      el('p', { class: 'caption', text: 'Persons are anonymous ranks (P1 is the person with the most tokens added); the page holds no person id or name.' }));
+      el('p', { class: 'caption', text: 'Persons are anonymous ranks (P1 is the person with the most tokens added); the page holds no person id or name.' }),
+      meaningBlock(AT_MEANINGS));
     atAdd(root, el('h2', { id: 'at-deletes', text: 'Who deletes whose code' }),
       el('p', { class: 'small', text: `Rows are the firm of the remover; columns are the firm of the original author. The ${fInt(x.t.mats.f[x.t.mats.i.indexOf(-1)] ? x.t.mats.f[x.t.mats.i.indexOf(-1)].length : 0)} groups are the 10 firms that removed or lost the most tokens, then each non-firm, then the other firms together. A cell is the count of removed tokens; the shade is the share of the column (the removed tokens of the original firm). The diagonal is self-deletion.` }),
       atMatrix(rel, x.t, -1),
@@ -222,7 +280,10 @@
     const sd = atRow(x.t.selfdel, r.i);
     return el('div', null,
       x.affNote ? el('p', { class: 'caption', text: `The all-time tables have no rows for ${S.aff}; this section shows ${x.aff}.` }) : null,
-      atTiles(s, sd), atMeasureTable(s),
+      atTiles(s, sd, x.t), atMeasureTable(s, x.t), atEqual(s, 'this subsystem'),
+      el('p', { class: 'caption', text: 'The position under a value compares it with the all-time rows of all subsystems of the rule. The meanings of these values are on the History page and under "Measures of both layers".' }),
+      meaningList(['alltime', 'tokens', 'self_deletion', 'fate']),
+      el('p', { class: 'caption', text: 'The position under a share of the fate of leavers\' code compares it with the rows of all subsystems of the rule with the same layer and group. The share is the integer count of tokens / the tokens added, so the order is exact.' }),
       el('h3', { text: 'Who deletes whose code' }),
       el('p', { class: 'small', text: 'Rows are the firm of the remover; columns are the firm of the original author: the 6 firms that removed or lost the most tokens here, each non-firm, then the other firms. The shade is the share of the column.' }),
       ...(x.a.detail ? [atMatrix(rel, x.t, r.i), el('h3', { text: 'Largest cross-firm pairs' }), atPairs(rel, x.t, r.i, 8)]

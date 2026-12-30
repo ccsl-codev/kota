@@ -513,3 +513,105 @@ def test_coprime_base_splits_shared_factors():
     assert sorted(_coprime_base([6, 10, 15])) == [2, 3, 5]
     assert _coprime_base([1, 1]) == []
     assert prod(_coprime_base([2**5])) == 2**5
+
+
+# ---- relative position (kota.metrics.position) ----
+
+from fractions import Fraction as _F  # noqa: E402
+
+from kota.metrics.position import Position, exact_values, positions, ranks  # noqa: E402
+
+
+def test_positions_empty_and_single():
+    assert positions([]) == []
+    assert positions([None, None]) == [None, None]
+    assert positions([7]) == [Position(rank=1, n=1, lower=0, equal=1)]
+    assert positions([7])[0].percentile == _F(1, 2)
+    assert positions([7])[0].higher == 0
+
+
+def test_positions_ties_share_a_rank_and_skip_places():
+    p = positions([3, 5, 5, 1, None, 5])
+    assert [x and x.rank for x in p] == [4, 1, 1, 5, None, 1]
+    assert p[0] == Position(rank=4, n=5, lower=1, equal=1)
+    assert p[1] == Position(rank=1, n=5, lower=2, equal=3)
+    assert p[3] == Position(rank=5, n=5, lower=0, equal=1)
+    assert p[1].higher == 0 and p[0].higher == 3
+    assert p[1].percentile == _F(2 * 2 + 3, 10)
+    assert p[3].percentile == _F(1, 10)
+    assert p[0].percentile == _F(3, 10)
+    assert ranks([3, 5, 5, 1, None, 5]) == [4, 1, 1, 5, None, 1]
+
+
+def test_positions_all_equal():
+    p = positions([2, 2, 2])
+    assert all(x == Position(rank=1, n=3, lower=0, equal=3) for x in p)
+    assert p[0].percentile == _F(1, 2)
+
+
+def test_positions_are_exact_at_the_float_boundary():
+    a, b = _F(1, 3), _F(1, 10) + _F(1, 10) + _F(1, 10) + _F(1, 30)
+    assert a == b
+    assert ranks([a, b, _F(1, 3) + _F(1, 10**30)]) == [2, 2, 1]
+    big = 2**60
+    assert ranks([big, big + 1, big]) == [2, 1, 2]
+    assert ranks([_F(0), 0, _F(-1, 2)]) == [1, 1, 3]
+
+
+def test_positions_refuse_floats_and_bools():
+    with pytest.raises(TypeError, match="^a position needs an int or a Fraction, not float$"):
+        positions([0.5, _F(1, 2)])
+    with pytest.raises(TypeError, match="not bool$"):
+        positions([True, 1])
+
+
+def test_positions_percentile_bounds_and_order():
+    rng = random.Random(5)
+    vals = [rng.randint(0, 6) for _ in range(40)]
+    p = positions(vals)
+    assert all(0 < x.percentile < 1 for x in p)
+    for x, v in zip(p, vals):
+        assert x.lower == sum(1 for w in vals if w < v)
+        assert x.equal == sum(1 for w in vals if w == v)
+        assert x.rank == 1 + sum(1 for w in vals if w > v)
+        assert x.n == len(vals)
+
+
+def _sums(units):
+    vals = sorted(u for u in units if u > 0)
+    desc = vals[::-1]
+    return (len(vals), sum(vals), sum(v * v for v in vals), sum(i * v for i, v in enumerate(vals, 1)),
+            {k: sum(desc[:k]) for k in (1, 4, 10)})
+
+
+def test_exact_values_match_the_float_measures():
+    rng = random.Random(11)
+    for _ in range(30):
+        units = {f"h{i}": rng.randint(0, 500) for i in range(rng.randint(1, 15))}
+        n, t, s2, w, tops = _sums(units.values())
+        ex = exact_values(n, t, s2, w, tops)
+        if not t:
+            assert ex is None
+            continue
+        assert float(ex["hhi"]) == pytest.approx(hhi(units), rel=1e-12)
+        assert float(ex["eff"]) == pytest.approx(effective_holders(units), rel=1e-12)
+        assert float(ex["gini"]) == pytest.approx(gini(units), abs=1e-12)
+        kept = sorted((v for v in units.values() if v > 0), reverse=True)
+        for k in (1, 4, 10):
+            assert ex[f"cr{k}"] == _F(sum(kept[:k]), t)
+
+
+def test_exact_values_fixed_cases():
+    assert exact_values(0, 0, 0, 0, {}) is None
+    assert exact_values(2, 0, 0, 0, {}) is None
+    assert exact_values(0, 5, 25, 5, {}) is None
+    assert exact_values(1, 1, 1, 1, {1: 1}) == {"hhi": 1, "eff": 1, "gini": 0, "cr1": 1}
+    one = exact_values(1, 5, 25, 5, {1: 5})
+    assert one == {"hhi": 1, "eff": 1, "gini": 0, "cr1": 1}
+    two = exact_values(*_sums([1, 3]))
+    assert two["hhi"] == _F(10, 16) and two["eff"] == _F(16, 10)
+    assert two["gini"] == _F(2 * 7, 2 * 4) - _F(3, 2) == _F(1, 4)
+    assert two["cr1"] == _F(3, 4) and two["cr4"] == 1 and two["cr10"] == 1
+    eq = exact_values(*_sums([4, 4, 4]))
+    assert eq["eff"] == 3 and eq["gini"] == 0 and eq["hhi"] == _F(1, 3)
+    assert all(isinstance(v, _F) or isinstance(v, int) for v in eq.values())

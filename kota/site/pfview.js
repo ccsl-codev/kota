@@ -445,7 +445,10 @@
     out.append(el('h3', { text: 'Developers by rank (anonymous)' }),
       table([{ key: 'rank', label: 'rank', num: true }].concat(RS_TITLES.map(([k, t]) => ({ key: k, label: t, num: true, fmt: fInt }))),
         Array.from({ length: n }, (_, j) => Object.assign({ rank: `D${j + 1}` }, Object.fromEntries(RS_TITLES.map(([k]) => [k, (dev[k] || [])[j]]))))),
-      el('p', { class: 'caption', text: `Each column has its own order: rank D1 of one column and D1 of another column can be different persons. Persons: ${RS_TITLES.map(([k, t]) => `${t} ${fInt((st.persons || {})[k])}`).join('; ')}. The 10 largest persons hold ${RS_TITLES.map(([k, t]) => `${fPct((st.top10_developer_share || {})[k])} of the ${t}`).join(', ')}.` }));
+      el('p', { class: 'caption', text: `Each column has its own order: rank D1 of one column and D1 of another column can be different persons. Persons: ${RS_TITLES.map(([k, t]) => `${t} ${fInt((st.persons || {})[k])}`).join('; ')}. The 10 largest persons hold ${RS_TITLES.map(([k, t]) => `${fPct((st.top10_developer_share || {})[k])} of the ${t}`).join(', ')}.` }),
+      kernelNote(),
+      el('p', { class: 'caption equal-holders' }, 'The release statistics hold the 30 largest organizations and persons of each count, not all holders, so they give no HHI and no equal-holders reading.'),
+      el('h4', { text: 'What these values mean' }), meaningList(['top10_share']));
     return out;
   }
 

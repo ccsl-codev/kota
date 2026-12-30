@@ -252,3 +252,138 @@ def test_gitdm_image_is_in_the_patchflow_block(histpage):
 
 def test_gitdm_view_without_the_image(tmp_path):
     assert gitdm_view(tmp_path) is None
+
+
+def test_exact_sums_and_ranks_of_the_alltime_rows(tmp_path):
+    from fractions import Fraction
+
+    from kota.metrics.position import ranks
+    from kota.site.alltime import RANKED, exact_row, exact_sums
+    p = tmp_path / "contribution.parquet"
+    # (subsystem, holder, layer, added, alive); "independent" is not a firm
+    data = [("a", "acme", "firm", 6, 2), ("a", "globex", "firm", 2, 2), ("a", "independent", "firm", 9, 9),
+            ("a", PERSONS[0], "person", 6, 2), ("a", PERSONS[1], "person", 2, 0),
+            ("b", "acme", "firm", 3, 3), ("b", "globex", "firm", 3, 3), ("b", PERSONS[0], "person", 4, 4)]
+    _write(p, [{**K, "affiliation": "orgdb-4.9", "subsystem_rule": "r", "subsystem": s, "layer": l, "holder": h,
+                "is_firm": h in FIRMS if l == "firm" else None, "added": a, "alive": v, "deleted": a - v,
+                "deleted_share": 0.0, "added_share": 0.0, "alive_share": 0.0} for s, h, l, a, v in data])
+    with duckdb.connect() as con:
+        sums = exact_sums(con, f"'{p}'")
+    assert sums[("r", "a", "firm", "a")] == (2, 8, 40, 1 * 2 + 2 * 6)
+    assert sums[("r", "a", "person", "s")] == (1, 2, 4, 2)
+    assert ("r", "a", "firm", "x") not in sums
+    v = {"a_p_holders": 2, "a_p_tf": 2, "a_p_pony": 1, "a_f_holders": 2, "a_f_tf": 1, "a_f_ef": 1,
+         "s_p_holders": 0, "s_p_tf": 0, "s_f_holders": 2, "s_f_tf": 1, "s_f_ef": 1.0}
+    ex = exact_row(v, sums, "r", "a")
+    assert set(ex) == set(RANKED)
+    assert ex["a_f_hhi"] == Fraction(40, 64) and ex["a_f_eff"] == Fraction(64, 40)
+    assert ex["a_f_gini"] == Fraction(2 * 14, 2 * 8) - Fraction(3, 2)
+    assert ex["a_f_ratio"] == ex["a_f_log2"] == Fraction(2, 1)
+    # no person holder in the surviving view: no value; a float count has no value either
+    assert ex["s_p_tf"] is None and ex["s_p_hhi"] is None and ex["s_f_ratio"] is None and ex["s_f_ef"] is None
+    b = exact_row({"a_p_holders": 1, "a_p_tf": 0, "a_f_holders": 2, "a_f_tf": 2}, sums, "r", "b")
+    assert b["a_f_hhi"] == Fraction(1, 2) and b["a_f_ratio"] == 0 and b["a_f_log2"] is None
+    assert ranks([ex["a_f_hhi"], b["a_f_hhi"]]) == [1, 2]
+
+
+def test_alltime_rows_have_exact_ranks(histpage):
+    _, rel, at = histpage
+    t = at["affs"]["orgdb-4.9"]["rules"]["maintainers-list"]["subs"]
+    from kota.site.alltime import RANKED
+    for c in RANKED:
+        assert len(t["rk_" + c]) == len(t["i"])
+    rows = {r["i"]: r for r in _rows(t)}
+    net = rel["names"]["maintainers-list"].index("net")
+    assert rows[net]["rk_a_p_hhi"] == 1 and rows[net]["rk_s_f_tf"] == 1 and rows[net]["rk_a_f_ratio"] == 1
+    assert all(rows[i]["rk_" + c] is None for i in (-1, -2) for c in RANKED)
+
+
+def test_fate_shares_have_exact_ranks(tmp_path):
+    from fractions import Fraction
+
+    from kota.site.alltime import fate_share
+    assert fate_share(1, 3) == Fraction(1, 3) and fate_share(0, 5) == 0
+    assert fate_share(1, 0) is None and fate_share(None, 3) is None and fate_share(0.5, 1) is None
+    run = make_run(tmp_path / "runs")
+    make_alltime(run)
+    a = {**K, "affiliation": "orgdb-4.9"}
+    # net: 333 / 1000 and sound: 1 / 3 alive are the same rounded decimal (0.333), not the same value
+    parts = {"(all)": (1000, 500, 100, 200, 150, 50), "net": (1000, 333, 100, 300, 167, 100), "sound": (3, 1, 1, 1, 0, 0)}
+    _write(run / "history-views" / "alltime" / "orgdb-4.9" / "fate.parquet", [
+        {**a, "subsystem_rule": rule, "subsystem": sub, "layer": layer, "group": g, "holders": 2, "units": u,
+         "alive": al, "same_firm": sf, "other_firm": of, "unaffiliated": ua, "no_remover": nr,
+         "alive_share": round(al / u, 3), "same_firm_share": round(sf / u, 3), "other_firm_share": round(of / u, 3),
+         "unaffiliated_share": round(ua / u, 3), "no_remover_share": round(nr / u, 3)}
+        for rule in RULES for sub, (u, al, sf, of, ua, nr) in parts.items()
+        for layer in ("person", "firm") for g in ("leaver", "active")])
+    out = tmp_path / "x.html"
+    site.build(["vt"], out, [tmp_path / "runs"], mirror=None)
+    rel = decode(out.read_text())["releases"][0]
+    at = block(out.read_text(), "kota-alltime", "vt")["alltime"]
+    t = at["affs"]["orgdb-4.9"]["rules"]["maintainers-list"]["fate"]["person|leaver"]
+    rows = {r["i"]: r for r in _rows(t)}
+    names = rel["names"]["maintainers-list"]
+    net, sound = rows[names.index("net")], rows[names.index("sound")]
+    assert net["alive"] == sound["alive"] == 0.333
+    assert (sound["rk_alive"], net["rk_alive"]) == (1, 2)
+    assert (sound["rk_same"], net["rk_same"]) == (1, 2) and (net["rk_other"], sound["rk_other"]) == (2, 1)
+    assert (net["rk_unaff"], sound["rk_unaff"]) == (1, 2) and (net["rk_none"], sound["rk_none"]) == (1, 2)
+    assert all(rows[-1]["rk_" + k] is None for k in ("alive", "same", "other", "unaff", "none"))
+
+
+def _owners(pairs):
+    return json.dumps([{"holder": h, "patches": v} for h, v in pairs])
+
+
+def test_flow_exact_values_from_the_owner_list():
+    from fractions import Fraction
+
+    from kota.site.build import flow_exact
+    p = flow_exact({"layer": "person", "holder_patches": 8, "owner_shares": _owners([(PERSONS[0], 6), (PERSONS[1], 2)])})
+    assert p == {"top_share": Fraction(6, 8), "hhi": Fraction(40, 64), "effective_holders": Fraction(64, 40)}
+    # the firm layer leaves out the non-firms, as the stored measures do
+    f = flow_exact({"layer": "firm", "holder_patches": 6, "owner_shares": _owners([("acme", 5), ("independent", 3), ("globex", 1)])})
+    assert f == {"top_share": Fraction(5, 6), "hhi": Fraction(26, 36), "effective_holders": Fraction(36, 26)}
+    # a list of 50 owners that holds every patch is exact; a list of 50 that stops before is not
+    full = [(f"{k:016x}", 2) for k in range(50)]
+    assert flow_exact({"layer": "person", "holder_patches": 100, "owner_shares": _owners(full)})["hhi"] == Fraction(200, 10000)
+    stopped = flow_exact({"layer": "person", "holder_patches": 101, "owner_shares": _owners(full)})
+    assert stopped == {"top_share": Fraction(2, 101), "hhi": None, "effective_holders": None}
+    for invalid in ({"layer": "person", "holder_patches": 8.0, "owner_shares": _owners([(PERSONS[0], 8)])},
+                {"layer": "person", "holder_patches": 0, "owner_shares": "[]"},
+                {"layer": "person", "holder_patches": 3, "owner_shares": "not json"},
+                {"layer": "person", "holder_patches": 3, "owner_shares": _owners([(PERSONS[0], 3.0)])}):
+        assert flow_exact(invalid)["top_share"] is None and flow_exact(invalid)["hhi"] is None
+
+
+def test_patch_flow_rows_have_exact_ranks_and_no_owner_ids(tmp_path):
+    run = make_run(tmp_path / "runs")
+    make_flow(run)
+    base = {"release": "vt", "identity": "cregit-unify", "affiliation": "orgdb-4.9", "subsystem_rule": "maintainers-section",
+            "hop": "applied", "patches": 10, "trees": 2, "top_tree": "net", "top_tree_share": 0.5, "tree_shares": "[]",
+            "top_holder": None, "truck_factor": 1, "elephant_factor": 1}
+    many = [(f"{k:016x}", 2) for k in range(50)]
+    # (subsystem, layer, holder_patches, owners, stored top share, stored hhi)
+    data = [("(all)", "person", 9, [(PERSONS[0], 9)], 1.0, 1.0),
+            ("net", "person", 8, [(PERSONS[0], 6), (PERSONS[1], 2)], 0.75, 0.625),
+            ("sound", "person", 3, [(PERSONS[0], 2), (PERSONS[1], 1)], 0.667, 0.556),
+            ("tiny", "person", 101, many, 0.0198, 0.0198),
+            ("net", "firm", 6, [("acme", 5), ("independent", 3), ("globex", 1)], 0.833, 0.722),
+            ("sound", "firm", 3, [("acme", 3)], 1.0, 1.0)]
+    _write(run / "patchflow" / "authority.parquet", [
+        {**base, "subsystem": s, "layer": l, "holders": len(o), "holder_patches": hp, "top_share": ts, "hhi": h,
+         "effective_holders": 1 / h, "owner_shares": _owners(o)} for s, l, hp, o, ts, h in data])
+    out = tmp_path / "x.html"
+    site.build(["vt"], out, [tmp_path / "runs"], mirror=None)
+    html = out.read_text()
+    flow = block(html, "kota-patchflow", "vt")["patchflow"]
+    t = flow["tables"]["authority"]
+    assert "owner_shares" not in t and "owner_shares" in flow["dropped"]["authority"]
+    assert not any(p in json.dumps(flow) for p in PERSONS[:2] + [h for h, _ in many])
+    rows = {(r["subsystem"], r["layer"]): r for r in _rows(t)}
+    rk = lambda s, l: tuple(rows[(s, l)]["rk_" + c] for c in ("top_share", "hhi", "effective_holders"))  # noqa: E731
+    assert rk("(all)", "person") == (None, None, None)
+    assert rk("net", "person") == (1, 1, 2) and rk("sound", "person") == (2, 2, 1)
+    # the list stops at 50 owners: a top share, but no HHI and no effective holders
+    assert rk("tiny", "person") == (3, None, None)
+    assert rk("net", "firm") == (2, 2, 1) and rk("sound", "firm") == (1, 1, 2)

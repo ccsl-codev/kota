@@ -168,10 +168,69 @@
         r.reversed = !!(r.f_tf && isNum(r.p_tf) && r.p_tf < r.f_tf);
         out.push(r);
       }
+      if (ei >= 0) for (const c of ['p_tf', 'f_tf']) intRanks(out, c);
+      setPositions(out, 'ratio', (r) => frac(r.p_tf, r.f_tf));
+      setPositions(out, 'log2_ratio', (r) => (r.p_tf > 0 ? frac(r.p_tf, r.f_tf) : null));
     }
     cache.set(key, out);
     return out;
   }
+  // Ranks as kota.metrics.position: rank 1 = highest value, equal values share a rank. Used for
+  // the truck factor of another expert rule, an integer; a row with no rank keeps none.
+  function intRanks(list, c) {
+    const vals = list.filter((r) => isNum(r['rk_' + c]) && Number.isInteger(r[c])).map((r) => r[c]).sort((a, b) => b - a);
+    const first = new Map();
+    vals.forEach((v, j) => { if (!first.has(v)) first.set(v, j + 1); });
+    for (const r of list) r['rk_' + c] = isNum(r['rk_' + c]) && Number.isInteger(r[c]) ? first.get(r[c]) : null;
+  }
+  // Position of a row among the rows of its list (all subsystems of the rule), from the integer
+  // ranks of the bundle: higher = rank - 1, equal = rows of the same rank, lower = the rest.
+  function posOf(r, c, list = rows()) {
+    if (!list.rankStats) {
+      const st = {};
+      for (const x of list) for (const k of Object.keys(x)) if (k.startsWith('rk_') && isNum(x[k])) {
+        const s = st[k] || (st[k] = { n: 0, eq: new Map() });
+        s.n++; s.eq.set(x[k], (s.eq.get(x[k]) || 0) + 1);
+      }
+      list.rankStats = st;
+    }
+    const rk = r && r['rk_' + c], s = list.rankStats['rk_' + c];
+    if (!isNum(rk) || !s) return null;
+    const equal = s.eq.get(rk), lower = s.n - (rk - 1) - equal;
+    return { rank: rk, n: s.n, lower, equal, pct: (2 * lower + equal) / (2 * s.n) };
+  }
+  const fPos = (p) => (p ? `${fInt(p.rank)} of ${fInt(p.n)}${p.equal > 1 ? ` (tie of ${fInt(p.equal)})` : ''} · percentile ${fNum(100 * p.pct, 1)}` : '–');
+  // Positions computed in the page, as kota.metrics.position: a value is an integer or a fraction
+  // [numerator, denominator] of integers (denominator above 0); null is no value. The order
+  // decisions compare BigInt cross products of integers. A float value throws a TypeError.
+  function exactPositions(vals) {
+    const big = (x) => { if (!Number.isInteger(x)) throw new TypeError(`a position needs integers, not ${x}`); return BigInt(x); };
+    const ks = vals.map((v) => (v == null ? null : Array.isArray(v) ? [big(v[0]), big(v[1])] : [big(v), 1n]));
+    for (const k of ks) if (k && k[1] <= 0n) throw new RangeError('a fraction needs a denominator above 0');
+    const cmp = (a, b) => { const x = a[0] * b[1], y = b[0] * a[1]; return x < y ? -1 : x > y ? 1 : 0; };
+    const idx = ks.map((k, j) => j).filter((j) => ks[j]).sort((a, b) => cmp(ks[a], ks[b]) || a - b);
+    const n = idx.length, out = vals.map(() => null);
+    for (let j = 0; j < n;) {
+      let k = j;
+      while (k + 1 < n && cmp(ks[idx[k + 1]], ks[idx[j]]) === 0) k++;
+      const p = { rank: n - k, n, lower: j, equal: k - j + 1, pct: (2 * j + (k - j + 1)) / (2 * n) };
+      for (let t = j; t <= k; t++) out[idx[t]] = p;
+      j = k + 1;
+    }
+    return out;
+  }
+  // Sets r['pos_' + c] on each row of list: the position of value(r) among the values of list.
+  function setPositions(list, c, value) {
+    const ps = exactPositions(list.map(value));
+    list.forEach((r, j) => { r['pos_' + c] = ps[j]; });
+    return list;
+  }
+  const isInt = (x) => Number.isInteger(x);
+  const frac = (a, b) => (isInt(a) && isInt(b) && b > 0 ? [a, b] : null);
+  // The position of column c of a row: computed in the page (pos_c) or from the ranks of the bundle.
+  const posAny = (r, c, list) => (r && r['pos_' + c] !== undefined ? r['pos_' + c] : posOf(r, c, list));
+  // A table cell: the value, then its position on a second line.
+  const withPos = (text, p) => (p ? el('span', null, text, el('br'), el('span', { class: 'small muted' }, `position ${fPos(p)}`)) : text);
   const rows = () => rowsOf();
   function kernelOf(rel = R(), rule = S.rule) {
     const k = rel.kernel[subKey(rule, rel)];
@@ -350,6 +409,29 @@
       out.push(r);
     }
     return out;
+  }
+  // The rows of subsystem i, each with pos_<c>: the position of specs[c](row) among the rows of all
+  // subsystems (i >= 0) of the same group (the slice, the year or the trailer).
+  const HPOS = new WeakMap();
+  function histRowsPos(h, view, key, i, group, specs) {
+    const t = h && h[view] && h[view][key];
+    if (!t) return null;
+    let all = HPOS.get(t);
+    if (!all) {
+      const cols = Object.keys(t);
+      all = [];
+      for (let j = 0; j < t.i.length; j++) {
+        if (t.i[j] < 0) continue;
+        const r = {};
+        for (const c of cols) r[c] = t[c][j];
+        all.push(r);
+      }
+      const groups = new Map();
+      for (const r of all) { if (!groups.has(r[group])) groups.set(r[group], []); groups.get(r[group]).push(r); }
+      for (const list of groups.values()) for (const [c, fn] of Object.entries(specs)) setPositions(list, c, fn);
+      HPOS.set(t, all);
+    }
+    return all.filter((r) => r.i === i);
   }
 
   // ---------- state and URL ----------
@@ -686,7 +768,10 @@
         tile(fInt(k && k.p_tf), 'person-TF'), tile(fInt(k && k.f_tf), 'firm-TF'), tile(fNum(k && k.ratio, 2), 'ratio'),
         tile(fInt(k && k.pony), 'Pony Factor'), tile(fInt(k && k.f_ef), 'Elephant Factor (firms)'),
         tile(fNum(k && k.p_hhi, 4), 'person HHI'), tile(fNum(k && k.p_eff, 0), 'effective persons'), tile(fBig(k && k.units), 'units')),
-      el('p', { class: 'caption' }, 'The truck factor, the Pony Factor and the person measures are not sums of subsystem values. They come from the kernel-wide row (all files) of the rule and do not change with the selection.'));
+      el('p', { class: 'caption' }, 'The truck factor, the Pony Factor and the person measures are not sums of subsystem values. They come from the kernel-wide row (all files) of the rule and do not change with the selection.'),
+      el('p', { class: 'equal-holders' }, `Equal-holders unit, the selection: the firm layer ${equalHolders(a.neff, 'firms')}.`),
+      kernelEqual(k),
+      el('p', { class: 'caption selection-position' }, B.text.selection_position || ''), kernelNote());
   }
 
   V.overview = (root) => {
@@ -707,21 +792,25 @@
     // table
     const list = sortRows(incRows().map((r) => Object.assign(r, { top_firm: topFirmName(r), top_share: topFirmShare(r) })));
     root.append(el('h2', { text: `Subsystems of the selection (${fInt(list.length)})` }));
+    const pc = (key, label, fmt) => ({ key, label, num: true, cell: (r) => withPos(fmt(r[key]), posAny(r, key)) });
     const cols = [
       { key: 'name', label: 'subsystem', cls: 'name', cell: (r) => subLink(r.name) },
       { key: 'units', label: 'units', num: true, fmt: fInt }, { key: 'files', label: 'files', num: true, fmt: fInt },
       { key: 'p_holders', label: 'persons', num: true, fmt: fInt }, { key: 'f_holders', label: 'firms', num: true, fmt: fInt },
-      { key: 'p_tf', label: 'person-TF', num: true, fmt: fInt }, { key: 'f_tf', label: 'firm-TF', num: true, fmt: fInt },
-      { key: 'ratio', label: 'ratio', num: true, fmt: (x) => fNum(x) }, { key: 'log2_ratio', label: 'log2 ratio', num: true, fmt: (x) => fNum(x) },
+      pc('p_tf', 'person-TF', fInt), pc('f_tf', 'firm-TF', fInt),
+      pc('ratio', 'ratio', (x) => fNum(x)), pc('log2_ratio', 'log2 ratio', (x) => fNum(x)),
       { key: 'reversed', label: 'reversed', fmt: (x) => (x ? 'yes' : '') },
-      { key: 'pony', label: 'Pony Factor', num: true, fmt: fInt }, { key: 'f_ef', label: 'Elephant Factor', num: true, fmt: fInt },
-      { key: 'coverage', label: 'firm coverage', num: true, fmt: (x) => fPct(x) },
-      { key: 'f_hhi', label: 'firm HHI', num: true, fmt: (x) => fNum(x, 3) },
-      { key: 'f_cr1', label: 'firm CR1', num: true, fmt: (x) => fPct(x) },
+      pc('pony', 'Pony Factor', fInt), pc('f_ef', 'Elephant Factor', fInt),
+      pc('coverage', 'firm coverage', (x) => fPct(x)),
+      pc('f_hhi', 'firm HHI', (x) => fNum(x, 3)),
+      { key: 'f_eff', label: 'equal-holders unit, firms', cls: 'small', cell: (r) => withPos(equalHolders(r.f_eff, 'firms'), posAny(r, 'f_eff')) },
+      pc('f_cr1', 'firm CR1', (x) => fPct(x)),
       { key: 'top_firm', label: 'largest firm', cell: (r) => r.top_firm ? `${r.top_firm} (${fPct(r.top_share, 0)})` : '–' },
     ];
     root.append(table(cols, list.slice(0, tableLimit), { sortable: true }));
     if (list.length > tableLimit) root.append(el('p', { class: 'more' }, el('button', { type: 'button', onclick: () => { tableLimit += 200; render(); } }, `Show 200 more (${fInt(list.length - tableLimit)} not shown)`)));
+    root.append(el('p', { class: 'caption' }, `The position under a value compares it with all ${fInt(rows().length)} subsystems of ${ruleLabel(S.rule)}, not only the included ones. The largest firm and its share are a name and the CR1 of the firm layer.`),
+      meaningBlock(['units', 'holders', 'tf', 'ratio', 'log2_ratio', 'reversed', 'ef', 'coverage', 'hhi', 'eff', 'cr1', 'cr4', 'cr10']));
     // scatter
     const log = S.xs === 'log';
     const pts = list.filter((r) => isNum(r.p_tf) && isNum(r.f_tf) && (!log || (r.p_tf > 0 && r.f_tf > 0))).map((r) => ({ ...r, label: subText(r.name) }));
@@ -907,6 +996,13 @@
     const kids = new Map();
     for (const n of nodes) if (n.parent != null) { if (!kids.has(n.parent)) kids.set(n.parent, []); kids.get(n.parent).push(n); }
     for (const v of kids.values()) v.sort((a, b) => b.units - a.units);
+    // positions among the folders of the same depth, from the integer PF; no holder, no position
+    const depths = new Map();
+    for (const n of nodes) { if (!depths.has(n.depth)) depths.set(n.depth, []); depths.get(n.depth).push(n); }
+    for (const list of depths.values()) {
+      setPositions(list, 'person_pf', (n) => (n.person_holders > 0 && isInt(n.person_pf) ? n.person_pf : null));
+      setPositions(list, 'firm_pf', (n) => (n.firm_holders > 0 && isInt(n.firm_pf) ? n.firm_pf : null));
+    }
     const idx = { nodes, by, kids };
     cache.set(key, idx);
     return idx;
@@ -954,10 +1050,14 @@
     return svg;
   }
   const treeCols = () => [{ key: 'node', label: 'folder', cls: 'mono' }, { key: 'units', label: 'units', num: true, fmt: fInt },
-    { key: 'person_pf', label: 'person PF', num: true, fmt: fInt }, { key: 'person_pf_class', label: 'person class' },
-    { key: 'firm_pf', label: 'firm PF', num: true, fmt: fInt }, { key: 'firm_pf_class', label: 'firm class' },
+    { key: 'person_pf', label: 'person PF', num: true, cell: (x) => withPos(fInt(x.person_pf), x.pos_person_pf) }, { key: 'person_pf_class', label: 'person class' },
+    { key: 'firm_pf', label: 'firm PF', num: true, cell: (x) => withPos(fInt(x.firm_pf), x.pos_firm_pf) }, { key: 'firm_pf_class', label: 'firm class' },
     { key: 'firm_coverage', label: 'firm coverage', num: true, fmt: (x) => fPct(x) },
     { key: 'top_firm', label: 'largest firm', fmt: (x) => (x ? firmLabel(R(), x) : '–') }];
+  // The notes under a table of folders: position, equal-holders unit and meanings.
+  const treeNotes = () => el('div', null,
+    el('p', { class: 'caption' }, `${B.text.folder_position || ''} Firm coverage has no position: ${B.text.decimal_only || ''} The tree tables hold no HHI, so a folder has no equal-holders reading.`),
+    el('h4', { text: 'What these values mean' }), meaningList(['pf_folder', 'coverage']));
   // The tree folders of a subsystem: the folder itself (folder rules) or the F: folders of its
   // MAINTAINERS sections. Returns {nodes, note}.
   function foldersOf(name, rule = S.rule) {
@@ -1053,11 +1153,34 @@
     ['cr4', 'CR4', 'p_cr4', 'f_cr4', (x) => fPct(x), 'share of the 4 largest holders'],
     ['cr10', 'CR10', 'p_cr10', 'f_cr10', (x) => fPct(x), 'share of the 10 largest holders'],
   ];
+  const meaning = (id) => (B.text.meanings || {})[id] || '';
+  const equalHolders = (x, who) => (isNum(x) && x > 0 ? `behaves like ${fNum(x, 1)} equal ${who}` : `no ${who} with units`);
+  function positionNote() {
+    return el('div', { class: 'caption' }, para([B.text.position, B.text.equal_holders, B.text.holder_rule].filter(Boolean)));
+  }
+  function meaningList(ids) {
+    return el('dl', { class: 'meanings' }, ids.flatMap((id) => {
+      const row = MEASURE_ROWS.find((m) => m[0] === id);
+      const name = (B.text.meaning_names || {})[id] || (row ? row[1] : id);
+      return meaning(id) ? [el('dt', { text: name }), el('dd', { text: meaning(id) })] : [];
+    }));
+  }
+  // "What these values mean" with the given meaning ids, and the notes on position and holders.
+  const meaningBlock = (ids, extra = []) => el('div', { class: 'meaning-block' }, el('h3', { text: 'What these values mean' }), meaningList(ids),
+    el('div', { class: 'caption' }, para(extra.concat([B.text.position, B.text.equal_holders, B.text.holder_rule]).filter(Boolean))));
+  const kernelNote = () => el('p', { class: 'caption kernel-position' }, B.text.kernel_position || '');
+  const kernelEqual = (k, label = KW) => el('p', { class: 'equal-holders' },
+    `Equal-holders unit, ${label}: the person layer ${equalHolders(k && k.p_eff, 'persons')}; the firm layer ${equalHolders(k && k.f_eff, 'firms')}.`);
+  const MAIN_MEANINGS = ['units', 'holders', 'tf', 'ratio', 'log2_ratio', 'reversed', 'ef', 'major', 'hhi', 'eff', 'gini', 'cr1', 'cr4', 'cr10', 'coverage'];
   function measureTable(r) {
-    return table([{ key: 'label', label: 'measure' }, { key: 'p', label: 'persons', num: true }, { key: 'f', label: 'firms', num: true }, { key: 'note', label: '', cls: 'small muted' }],
-      MEASURE_ROWS.map(([, label, pk, fk, fmt, note]) => ({ label, p: fmt(r[pk]), f: fmt(r[fk]), note })).concat([
-        { label: 'firm coverage', p: '–', f: fPct(r.coverage), note: 'firm units / all units' },
-        { label: 'ratio · log2 ratio · reversed', p: `${fNum(r.ratio)} · ${fNum(r.log2_ratio)} · ${r.reversed ? 'yes' : 'no'}`, f: '', note: 'person-TF / firm-TF' }]));
+    const pos = (c) => (c && (r['rk_' + c] !== undefined || r['pos_' + c] !== undefined) ? fPos(posAny(r, c)) : '');
+    return table([{ key: 'label', label: 'measure' }, { key: 'p', label: 'persons', num: true }, { key: 'pp', label: 'position, persons', cls: 'small' },
+      { key: 'f', label: 'firms', num: true }, { key: 'fp', label: 'position, firms', cls: 'small' }, { key: 'note', label: '', cls: 'small muted' }],
+      MEASURE_ROWS.map(([, label, pk, fk, fmt, note]) => ({ label, p: fmt(r[pk]), pp: pos(pk), f: fmt(r[fk]), fp: pos(fk), note })).concat([
+        { label: 'firm coverage', p: '–', pp: '', f: fPct(r.coverage), fp: pos('coverage'), note: 'firm units / all units' },
+        { label: 'ratio', p: fNum(r.ratio), pp: pos('ratio'), f: '', fp: '', note: 'person-TF / firm-TF' },
+        { label: 'log2 ratio', p: fNum(r.log2_ratio), pp: pos('log2_ratio'), f: '', fp: '', note: 'log2(person-TF / firm-TF)' },
+        { label: 'reversed', p: r.reversed ? 'yes' : 'no', pp: '', f: '', fp: '', note: 'person-TF < firm-TF; a yes or no value has no position' }]));
   }
 
   function typeMixBlock(r, rel = R()) {
@@ -1113,15 +1236,21 @@
     root.append(el('nav', { class: 'toc', 'aria-label': 'Parts of the subsystem page' }, nav.map(([id, t], j) => [j ? ' · ' : '', el('a', { href: '#', target: '_self', onclick: (e) => { e.preventDefault(); const t2 = document.getElementById(id); if (t2) t2.scrollIntoView(); } }, t)])));
     root.append(el('div', { class: 'tiles' },
       tile(fInt(r.units), 'units'), tile(fInt(r.files), 'files'), tile(fInt(r.p_holders), 'persons'), tile(fInt(r.f_holders), 'firms'),
-      tile(fInt(r.p_tf), 'person-TF'), tile(fInt(r.f_tf), 'firm-TF'), tile(fNum(r.ratio, 2), 'ratio'), tile(fNum(r.log2_ratio, 2), 'log2 ratio'),
-      tile(r.reversed ? 'yes' : 'no', 'reversed'), tile(fInt(r.pony), 'Pony Factor'), tile(fInt(r.f_ef), 'Elephant Factor (firms)'),
-      tile(fPct(r.coverage), 'firm coverage')));
+      tile(fInt(r.p_tf), withPos('person-TF', posAny(r, 'p_tf'))), tile(fInt(r.f_tf), withPos('firm-TF', posAny(r, 'f_tf'))),
+      tile(fNum(r.ratio, 2), withPos('ratio', posAny(r, 'ratio'))), tile(fNum(r.log2_ratio, 2), withPos('log2 ratio', posAny(r, 'log2_ratio'))),
+      tile(r.reversed ? 'yes' : 'no', 'reversed'), tile(fInt(r.pony), withPos('Pony Factor', posAny(r, 'pony'))),
+      tile(fInt(r.f_ef), withPos('Elephant Factor (firms)', posAny(r, 'f_ef'))), tile(fPct(r.coverage), withPos('firm coverage', posAny(r, 'coverage')))),
+      el('p', { class: 'equal-holders' }, `Equal-holders unit: the person layer ${equalHolders(r.p_eff, 'persons')}; the firm layer ${equalHolders(r.f_eff, 'firms')}. The meanings of these values are under “Measures of both layers”.`));
     root.append(typeMixBlock(r));
     const mp = maintPanel(r.name, S.rule, true);
     if (mp) root.append(mp);
     else if (S.rule === 'maintainers-section' || S.rule === 'maintainers-list') root.append(el('p', { class: 'caption', text: 'No MAINTAINERS entry for this name in this file.' }));
     // measures
-    root.append(el('h2', { id: 'sec-measures', text: 'Measures of both layers' }), measureTable(r));
+    root.append(el('h2', { id: 'sec-measures', text: 'Measures of both layers' }), measureTable(r),
+      el('p', { class: 'equal-holders' }, `Equal-holders unit: the person layer ${equalHolders(r.p_eff, 'persons')} (${fInt(r.p_holders)} persons hold units); ` +
+        `the firm layer ${equalHolders(r.f_eff, 'firms')} (${fInt(r.f_holders)} firms hold units).`),
+      positionNote(),
+      el('h3', { text: 'What these values mean' }), meaningList(MAIN_MEANINGS));
     const parts = [{ who: 'firms', share: r.coverage, what: 'organizations of the database' }]
       .concat(PSEUDO.map(([k, id, what]) => ({ who: id, share: r[k], what })));
     root.append(el('h3', { text: 'Units by kind of firm-layer holder' }),
@@ -1187,7 +1316,7 @@
       const W = Math.max(320, Math.min(1100, root.clientWidth || 900)), H = Math.round(Math.max(260, Math.min(520, W * 0.45)));
       box.append(treemap(leaves, W, H, { label: `Treemap of ${label}`, onSelect: (n) => go({ view: 'heat-tree', root: n.node }), clickable: (n) => T.kids.has(n.node) && n.depth <= 2 }));
       root.append(el('p', { class: 'caption' }, `The tiles are ${label}${leaves.length >= 60 ? ' (the 60 largest)' : ''}. The area is the units, the colour the PF class. ${fo.note} Select a tile to open it in the heat tree.`),
-        el('details', null, el('summary', { class: 'small', text: 'Table of the tiles' }), table(treeCols(), leaves.map((d) => d.n))));
+        el('details', null, el('summary', { class: 'small', text: 'Table of the tiles' }), table(treeCols(), leaves.map((d) => d.n)), treeNotes()));
     }
     // organizations
     root.append(el('h2', { id: 'sec-orgs', text: 'Its organizations' }));
@@ -1247,7 +1376,7 @@
     // ages
     box.append(el('h3', { text: 'Age slices: who holds the code written in each period' }));
     const ak = `${S.attr}|${S.ident}|${S.aff}|${S.rule}`;
-    const ages = histRows(h, 'ages', ak, r.i);
+    const ages = histRowsPos(h, 'ages', ak, r.i, 'sl', { u: (x) => x.u, ph: (x) => x.ph, fh: (x) => x.fh, ptf: (x) => x.ptf, ftf: (x) => x.ftf, pony: (x) => x.pony, cov: (x) => frac(x.cu, x.ca) });
     if (!ages) {
       const have = uniq(histKeys(h, 'ages').map((k) => k.split('|')).filter((k) => k[3] === S.rule).map((k) => `${k[0]} with ${k[2]}`));
       box.append(el('p', { class: 'caption', text: `No age slices for ${S.attr}, ${S.aff} and ${S.rule}. ` + (have.length ? `They exist for: ${have.join('; ')}.` : `Age slices exist for the rules ${uniq(histKeys(h, 'ages').map((k) => k.split('|')[3])).join(', ') || 'none'}.`) }));
@@ -1267,16 +1396,19 @@
           encoding: { x: { field: 'slice', type: 'nominal', sort: order, title: null, axis: { labelAngle: -30 } }, y: { field: 'v', type: 'quantitative', title: 'truck factor', scale: { zero: true } },
             color: { field: 'who', type: 'nominal', scale: COLOR_LAYER(), legend: { orient: 'bottom', title: null } }, tooltip: [{ field: 'slice' }, { field: 'who' }, { field: 'v', title: 'TF' }] } },
       ], width: undefined, autosize: { type: 'pad' } });
-      box.append(table([{ key: 'label', label: 'slice' }, { key: 'u', label: 'units', num: true, fmt: fInt }, { key: 'sh', label: 'share', num: true, fmt: (x) => fPct(x) },
-        { key: 'ph', label: 'persons', num: true, fmt: fInt }, { key: 'fh', label: 'firms', num: true, fmt: fInt },
-        { key: 'ptf', label: 'person-TF', num: true, fmt: fInt }, { key: 'ftf', label: 'firm-TF', num: true, fmt: fInt }, { key: 'pony', label: 'Pony Factor', num: true, fmt: fInt },
-        { key: 'cov', label: 'firm coverage', num: true, fmt: (x) => fPct(x) },
+      const hp = (key, label, fmt) => ({ key, label, num: true, cell: (x) => withPos(fmt(x[key]), x['pos_' + key]) });
+      box.append(table([{ key: 'label', label: 'slice' }, hp('u', 'units', fInt), { key: 'sh', label: 'share', num: true, fmt: (x) => fPct(x) },
+        hp('ph', 'persons', fInt), hp('fh', 'firms', fInt),
+        hp('ptf', 'person-TF', fInt), hp('ftf', 'firm-TF', fInt), hp('pony', 'Pony Factor', fInt),
+        hp('cov', 'firm coverage', (x) => fPct(x)),
+        { key: 'pe', label: 'equal-holders unit', cls: 'small', cell: (x) => `persons: ${equalHolders(x.pe, 'persons')}; firms: ${equalHolders(x.fe, 'firms')}` },
         { key: 'tf', label: 'largest firm', cell: (x) => (isNum(x.tf) ? `${firmName(R(), x.tf)} (${fPct(x.tfs, 0)})` : '–') }], list),
-      el('p', { class: 'caption', text: 'A slice holds the surviving units whose author time falls in the period, counted back from the commit date of the tag. The measures of a slice use the units of that slice only.' }));
+      el('p', { class: 'caption', text: 'A slice holds the surviving units whose author time falls in the period, counted back from the commit date of the tag. The measures of a slice use the units of that slice only. The position under a value compares it with the same slice of all subsystems of the rule. The share of the largest firm and the equal-holders values have no position: ' + (B.text.decimal_only || '') }),
+      meaningBlock(['slice', 'slice_share', 'holders', 'tf', 'ef', 'coverage', 'eff', 'top_firm_share']));
     }
     // activity
     box.append(el('h3', { text: 'Activity over time: commits per year' }));
-    const act = histRows(h, 'activity', `${S.ident}|${S.aff}|${S.rule}`, r.i);
+    const act = histRowsPos(h, 'activity', `${S.ident}|${S.aff}|${S.rule}`, r.i, 'y', { c: (x) => x.c, pa: (x) => x.pa, fa: (x) => x.fa, f1: (x) => frac(x.tc, x.kc) });
     if (!act || !act.length) box.append(el('p', { class: 'caption', text: `No activity rows for ${S.aff} and ${S.rule}${histKeys(h, 'activity').length ? '' : ' (no activity table in this file)'}.` }));
     else {
       const ys = act.filter((x) => x.y >= 2005 && x.y <= tagYear).sort((a, b) => a.y - b.y);
@@ -1292,32 +1424,37 @@
         encoding: { x: { field: 'y', type: 'ordinal', title: null, axis: { labelAngle: -45 } }, y: { field: 'v', type: 'quantitative', title: 'holders' },
           color: { field: 'who', type: 'nominal', scale: COLOR_LAYER(), legend: { orient: 'bottom', title: null } }, tooltip: [{ field: 'y', title: 'year' }, { field: 'who' }, { field: 'v', title: 'holders' }] } });
       box.append(el('details', null, el('summary', { class: 'small', text: 'Table of the years' }),
-        table([{ key: 'y', label: 'year' }, { key: 'c', label: 'commits', num: true, fmt: fInt }, { key: 'pa', label: 'active persons', num: true, fmt: fInt },
-          { key: 'fa', label: 'active firms', num: true, fmt: fInt }, { key: 'f1', label: 'share of the top firm', num: true, fmt: (x) => fPct(x) },
+        table([{ key: 'y', label: 'year' }, { key: 'c', label: 'commits', num: true, cell: (x) => withPos(fInt(x.c), x.pos_c) },
+          { key: 'pa', label: 'active persons', num: true, cell: (x) => withPos(fInt(x.pa), x.pos_pa) },
+          { key: 'fa', label: 'active firms', num: true, cell: (x) => withPos(fInt(x.fa), x.pos_fa) }, { key: 'f1', label: 'share of the top firm', num: true, cell: (x) => withPos(fPct(x.f1), x.pos_f1) },
           { key: 'ft', label: 'top firm', cell: (x) => (isNum(x.ft) ? firmName(R(), x.ft) : '–') }], ys.slice().reverse())),
-        el('p', { class: 'caption', text: `One commit counts once in a year when it changes at least one file of the subsystem (no merges). Years before 2005 and after ${tagYear} are not shown. Firm shares are of the commits of firms (pseudo holders left out).` }));
+        el('p', { class: 'caption', text: `One commit counts once in a year when it changes at least one file of the subsystem (no merges). Years before 2005 and after ${tagYear} are not shown. Firm shares are of the commits of firms (pseudo holders left out). The position under a value compares it with the same year of all subsystems of the rule. The activity tables hold no HHI, so this section has no equal-holders reading.` }),
+        meaningBlock(['commits', 'active', 'top1_commits']));
     }
     // trailers
     box.append(el('h3', { text: 'Trailers: who signs off, reviews, acks and tests' }));
     const tk = `${S.ident}|${S.aff}|${S.rule}`;
-    const tr = histRows(h, 'trailers', tk, r.i);
+    const tr = histRowsPos(h, 'trailers', tk, r.i, 'tr', { n: (x) => x.n, ph: (x) => x.ph, fh: (x) => x.fh, pef: (x) => x.pef, fef: (x) => x.fef });
     const tn = h.trailer_names || [];
     if (!tr || !tr.length) box.append(el('p', { class: 'caption', text: `No trailer rows for ${S.aff} and ${S.rule}.` }));
     else {
-      box.append(table([{ key: 'tr', label: 'trailer', fmt: (x) => tn[x] || x }, { key: 'n', label: 'trailers', num: true, fmt: fInt },
-        { key: 'ph', label: 'persons', num: true, fmt: fInt }, { key: 'fh', label: 'firms', num: true, fmt: fInt },
-        { key: 'pef', label: 'persons with 50%', num: true, fmt: fInt }, { key: 'fef', label: 'firms with 50%', num: true, fmt: fInt },
+      box.append(table([{ key: 'tr', label: 'trailer', fmt: (x) => tn[x] || x }, { key: 'n', label: 'trailers', num: true, cell: (x) => withPos(fInt(x.n), x.pos_n) },
+        { key: 'ph', label: 'persons', num: true, cell: (x) => withPos(fInt(x.ph), x.pos_ph) }, { key: 'fh', label: 'firms', num: true, cell: (x) => withPos(fInt(x.fh), x.pos_fh) },
+        { key: 'pef', label: 'persons with 50%', num: true, cell: (x) => withPos(fInt(x.pef), x.pos_pef) }, { key: 'fef', label: 'firms with 50%', num: true, cell: (x) => withPos(fInt(x.fef), x.pos_fef) },
+        { key: 'pe', label: 'equal-holders unit', cls: 'small', cell: (x) => `persons: ${equalHolders(x.pe, 'persons')}; firms: ${equalHolders(x.fe, 'firms')}` },
         { key: 'ft', label: 'top firm', cell: (x) => (isNum(x.ft) ? `${firmName(R(), x.ft)} (${fPct(x.ftop, 0)})` : '–') },
-        ], tr.sort((a, b) => b.n - a.n)),
-      el('p', { class: 'caption', text: 'A trailer is a footer line of a commit message (for example “Reviewed-by: name <address>”). “Persons with 50%” and “firms with 50%” are the fewest holders whose trailers reach half of the trailers (Elephant Factor on trailers). Firm shares leave out the pseudo holders.' }));
+        ], tr.sort((a, b) => b.n - a.n || a.tr - b.tr)),
+      el('p', { class: 'caption', text: 'A trailer is a footer line of a commit message (for example “Reviewed-by: name <address>”). “Persons with 50%” and “firms with 50%” are the fewest holders whose trailers reach half of the trailers (Elephant Factor on trailers). Firm shares leave out the pseudo holders. The position compares the value with the same trailer of all subsystems of the rule. The share of the top firm and the equal-holders values have no position: ' + (B.text.decimal_only || '') }),
+      meaningBlock(['trailers', 'holders', 'trailer_ef', 'eff', 'top_firm_share']));
     }
-    const sr = histRows(h, 'self_review', tk, r.i);
+    const sr = histRowsPos(h, 'self_review', tk, r.i, 'tr', { share: (x) => frac(x.same, x.pairs) });
     if (sr && sr.length) {
       box.append(el('h4', { text: 'Self-review share' }),
         table([{ key: 'tr', label: 'trailer', fmt: (x) => tn[x] || x }, { key: 'n', label: 'trailers', num: true, fmt: fInt },
           { key: 'pairs', label: 'firm pairs', num: true, fmt: fInt }, { key: 'same', label: 'same firm', num: true, fmt: fInt },
-          { key: 'share', label: 'self-review share', num: true, fmt: (x) => fPct(x) }, { key: 'own', label: 'reviewer is the author', num: true, fmt: fInt }], sr),
-        el('p', { class: 'caption', text: 'Firm pairs: the trailers where the reviewer and the author both map to a firm and the reviewer is not the author. Same firm: the pairs where it is the same firm. Self-review share = same firm / firm pairs.' }));
+          { key: 'share', label: 'self-review share', num: true, cell: (x) => withPos(fPct(x.share), x.pos_share) }, { key: 'own', label: 'reviewer is the author', num: true, fmt: fInt }], sr),
+        el('p', { class: 'caption', text: 'Firm pairs: the trailers where the reviewer and the author both map to a firm and the reviewer is not the author. Same firm: the pairs where it is the same firm. Self-review share = same firm / firm pairs. The position compares the share with the same trailer of all subsystems of the rule. The share is not a count of holders, so it has no equal-holders reading.' }),
+        meaningList(['self_review']));
     }
   }
 
@@ -1341,14 +1478,56 @@
       for (let j = 0; j < t[sc].length; j++) if (t[sc][j] === r.name && (!rc || t[rc][j] === S.rule) && (!ac || t[ac][j] === S.aff)) idx.push(j);
       const pref = ['hop', 'layer', 'patches', 'trees', 'top_tree', 'top_tree_share', 'tree_shares', 'holders', 'truck_factor', 'elephant_factor', 'top_share', 'top_owner_firm', 'top_code_firm', 'same_firm_share'];
       const rank = (c) => (pref.includes(c) ? pref.indexOf(c) : pref.length);
-      const keep = cols.filter((c) => c !== sc && c !== rc && c !== ac && c !== 'identity' && idx.some((j) => t[c][j] != null))
+      const keep = cols.filter((c) => c !== sc && c !== rc && c !== ac && c !== 'identity' && !c.startsWith('rk_') && idx.some((j) => t[c][j] != null))
         .sort((a, b) => rank(a) - rank(b));
       if (idx.length) hits.push({ name, t, cols: keep, idx });
     }
     if (!hits.length) return el('p', { class: 'caption', text: `The patch flow tables (${pf.source}) have no rows for this subsystem under ${S.rule}.` });
-    return el('div', null, hits.map((x) => el('div', null, el('p', { class: 'small muted', text: `Table ${x.name} (${pf.source})` }),
-      table(x.cols.map((c) => ({ key: c, label: c.replace(/_/g, ' '), num: typeof x.t[c][x.idx[0]] === 'number', fmt: flowCell })),
-        x.idx.slice(0, 50).map((j) => { const o = {}; for (const c of x.cols) o[c] = x.t[c][j]; return o; })))));
+    return el('div', null, hits.map((x) => {
+      const pos = flowPositions(x.t);
+      const cols = x.cols.map((c) => ({ key: c, label: c.replace(/_/g, ' '), num: typeof x.t[c][x.idx[0]] === 'number',
+        cell: (o) => (pos[c] ? withPos(flowCell(o[c]), pos[c][o._j]) : flowCell(o[c])) }));
+      if (x.cols.includes('effective_holders')) cols.push({ key: 'eq', label: 'equal-holders unit', cls: 'small', cell: (o) => equalHolders(o.effective_holders, o.layer === 'firm' ? 'firms' : 'persons') });
+      return el('div', null, el('p', { class: 'small muted', text: `Table ${x.name} (${pf.source})` }),
+        table(cols, x.idx.slice(0, 50).map((j) => { const o = { _j: j }; for (const c of x.cols) o[c] = x.t[c][j]; return o; })));
+    }), el('p', { class: 'caption', text: `The position under a value compares it with the rows of all subsystems of the table with the same hop and layer (the row "${KERNEL_NAME}" left out). The top share, the HHI and the effective holders come from the integer patches of the owners: the table lists the 50 owners with the most patches. The top share is exact on each row. HHI and effective holders are exact only when the listed owners hold all the patches of the row; a row where the list stops at 50 owners has no position for them, and n leaves it out. The overlap, the cosine and the two shares of the firm alignment compare the firm shares of the code (the holder table of the release) with the firm shares of the patch owners. The patch flow table holds only their decimal result, and the page does not join the two tables, so they have no position. The same-firm share has no position: ${B.text.decimal_only || ''}` }),
+    meaningBlock(['patches', 'trees', 'top_tree_share', 'owner_holders', 'tf', 'ef', 'hhi', 'eff', 'alignment', 'same_firm_share']));
+  }
+  // Exact positions of the patch flow columns: integer counts, and the top tree share as the
+  // integer patches of the top tree / the patches of the row.
+  const KERNEL_NAME = '(all)';
+  const FLOW_POS = {
+    truck_factor: (t, j) => t.truck_factor[j], elephant_factor: (t, j) => t.elephant_factor[j], holders: (t, j) => t.holders[j],
+    patches: (t, j) => t.patches[j], trees: (t, j) => t.trees[j],
+    top_tree_share: (t, j) => (t.tree_shares && Array.isArray(t.tree_shares[j]) && t.tree_shares[j][0] && t.patches ? frac(t.tree_shares[j][0][1], t.patches[j]) : null),
+  };
+  const FPOS = new WeakMap();
+  function flowPositions(t) {
+    if (FPOS.has(t)) return FPOS.get(t);
+    const cols = Object.keys(t), sc = cols.find((c) => c === 'subsystem') || cols.find((c) => c.includes('subsystem'));
+    const gk = ['identity', 'subsystem_rule', 'rule', 'affiliation', 'hop', 'layer'].filter((c) => cols.includes(c));
+    const n = t[sc] ? t[sc].length : 0, groups = new Map(), out = {};
+    for (let j = 0; j < n; j++) {
+      if (t[sc][j] === KERNEL_NAME) continue;
+      const g = gk.map((c) => t[c][j]).join('|');
+      if (!groups.has(g)) groups.set(g, []);
+      groups.get(g).push(j);
+    }
+    for (const [c, fn] of Object.entries(FLOW_POS)) {
+      out[c] = new Array(n).fill(null);
+      if (!cols.includes(c)) continue;
+      for (const js of groups.values()) exactPositions(js.map((j) => fn(t, j))).forEach((p, k) => { out[c][js[k]] = p; });
+    }
+    // The exact ranks rk_<c> of the build (top share, HHI, effective holders): a rank is an
+    // integer; its negative orders the rows in the same way, rank 1 first.
+    for (const rc of cols.filter((x) => x.startsWith('rk_'))) {
+      const c = rc.slice(3);
+      if (!cols.includes(c)) continue;
+      out[c] = new Array(n).fill(null);
+      for (const js of groups.values()) exactPositions(js.map((j) => (isNum(t[rc][j]) ? -t[rc][j] : null))).forEach((p, k) => { out[c][js[k]] = p; });
+    }
+    FPOS.set(t, out);
+    return out;
   }
 
   // ---- subsystem page: releases compared ----
@@ -1359,7 +1538,8 @@
     const per = rels.map((rel) => {
       const sw = sweepFor(rel);
       const expOk = S.exp === defaultExp() || (sw && sw.experts.includes(S.exp));
-      const row = rowsOf(rel, S.rule, expOk ? S.exp : `${rel.meta.default_expert.rule} ${rel.meta.default_expert.tau}`).find((x) => x.name === r.name) || null;
+      const list = rowsOf(rel, S.rule, expOk ? S.exp : `${rel.meta.default_expert.rule} ${rel.meta.default_expert.tau}`);
+      const row = list.find((x) => x.name === r.name) || null;
       let top = null;
       if (row) {
         const a = (rel.firm_units[subKey(S.rule, rel)] || [])[row.i] || [];
@@ -1367,17 +1547,18 @@
         for (let j = 1; j < a.length; j += 2) t += a[j];
         if (a.length) top = `${firmName(rel, a[0])} (${fPct(a[1] / (t || 1), 0)})`;
       }
-      return { rel, row, top, expOk };
+      return { rel, row, top, expOk, list };
     });
     const M = [['units', 'units', fInt], ['files', 'files', fInt], ['p_holders', 'persons', fInt], ['f_holders', 'firms', fInt],
       ['p_tf', 'person-TF', fInt], ['f_tf', 'firm-TF', fInt], ['ratio', 'ratio', (x) => fNum(x)], ['log2_ratio', 'log2 ratio', (x) => fNum(x)],
       ['pony', 'Pony Factor', fInt], ['f_ef', 'Elephant Factor (firms)', fInt], ['coverage', 'firm coverage', (x) => fPct(x)],
-      ['p_hhi', 'person HHI', (x) => fNum(x, 4)], ['f_hhi', 'firm HHI', (x) => fNum(x, 4)], ['f_eff', 'effective number of firms (1/HHI)', (x) => fNum(x, 1)],
+      ['p_hhi', 'person HHI', (x) => fNum(x, 4)], ['f_hhi', 'firm HHI', (x) => fNum(x, 4)],
+      ['p_eff', 'equal-holders unit, persons', (x) => equalHolders(x, 'persons')], ['f_eff', 'equal-holders unit, firms', (x) => equalHolders(x, 'firms')],
       ['f_cr1', 'firm CR1', (x) => fPct(x)], ['f_cr4', 'firm CR4', (x) => fPct(x)]];
     const first = per[0], last = per[per.length - 1];
     const data = M.map(([k, label, fmt]) => {
       const o = { label };
-      for (const p of per) o[p.rel.tag] = p.row ? fmt(p.row[k]) : 'not in this release';
+      for (const p of per) o[p.rel.tag] = p.row ? withPos(fmt(p.row[k]), posAny(p.row, k, p.list)) : 'not in this release';
       const a = first.row && first.row[k], b = last.row && last.row[k];
       o.change = isNum(a) && isNum(b) ? (k === 'coverage' || k.startsWith('f_cr') ? fSigned((b - a) * 100, 1) + ' points' : fSigned(b - a, Number.isInteger(a) && Number.isInteger(b) ? 0 : 3)) : '–';
       return o;
@@ -1386,7 +1567,7 @@
     const cols = [{ key: 'label', label: 'measure' }, ...per.map((p) => ({ key: p.rel.tag, label: p.rel.tag + (p.rel.tag === R().tag ? ' (shown)' : ''), num: true })),
       { key: 'change', label: `change ${first.rel.tag} → ${last.rel.tag}`, num: true }];
     return el('div', null, table(cols, data),
-      el('p', { class: 'caption' }, `The same subsystem name, rule, attribution and affiliation in each release. A subsystem can change its files between releases (MAINTAINERS changes, folders move), so a change of a measure can come from a change of the subsystem itself.` +
+      el('p', { class: 'caption' }, `The position under a value compares it with all subsystems of the rule in that release. The same subsystem name, rule, attribution and affiliation in each release. A subsystem can change its files between releases (MAINTAINERS changes, folders move), so a change of a measure can come from a change of the subsystem itself.` +
         (per.some((p) => !p.expOk) ? ` The expert rule ${expLabel(S.exp)} has no sweep in ${per.filter((p) => !p.expOk).map((p) => p.rel.tag).join(', ')}; there the truck factors use the default rule.` : '')));
   }
 
@@ -1430,6 +1611,20 @@
     root.append(table([{ key: 'who', label: '' }, { key: 'n', label: 'subsystems', num: true, fmt: fInt }, { key: 'q1', label: 'first quartile', num: true }, { key: 'md', label: 'median', num: true },
       { key: 'q3', label: 'third quartile', num: true }, { key: 'kw', label: KW, num: true }],
     [['persons', P, k && k[pk]], ['firms', F, k && k[fk]]].map(([who, a, kw]) => ({ who, n: a.length, q1: fNum(quantile(a, 0.25), 3), md: fNum(median(a), 3), q3: fNum(quantile(a, 0.75), 3), kw: fNum(kw, 3) }))));
+    const mid = S.meas === 'pf' ? 'ef' : S.meas;
+    const fmt = (MEASURE_ROWS.find((m) => m[0] === mid) || [])[4] || ((x) => fNum(x, 3));
+    const sorted = list.slice().sort((a, b) => b.units - a.units || a.i - b.i);
+    const shown = sorted.slice(0, tableLimit);
+    root.append(el('h2', { text: 'What this value means' }), meaningList(mid === 'eff' ? ['eff', 'hhi'] : [mid, 'eff']),
+      el('h2', { text: `Position of each subsystem among all subsystems of ${ruleLabel(S.rule)}` }),
+      table([{ key: 'name', label: 'subsystem', cell: (x) => subLink(x.name) },
+        { key: pk, label: 'persons', num: true, fmt: (v) => fmt(v) }, { key: 'pp', label: 'position, persons', cls: 'small', cell: (x) => fPos(posOf(x, pk)) },
+        { key: 'pe', label: 'equal-holders unit, persons', cls: 'small', cell: (x) => equalHolders(x.p_eff, 'persons') },
+        { key: fk, label: 'firms', num: true, fmt: (v) => fmt(v) }, { key: 'fp', label: 'position, firms', cls: 'small', cell: (x) => fPos(posOf(x, fk)) },
+        { key: 'fe', label: 'equal-holders unit, firms', cls: 'small', cell: (x) => equalHolders(x.f_eff, 'firms') }], shown,
+      { caption: `${shown.length < list.length ? `The ${fInt(shown.length)} largest of` : 'All'} ${fInt(list.length)} included subsystems, by units. The position compares each value with all ${fInt(rows().length)} subsystems of the rule, not only the included ones.` }),
+      list.length > shown.length ? el('p', { class: 'more' }, el('button', { type: 'button', onclick: () => { tableLimit += 200; render(); } }, `Show 200 more (${fInt(list.length - shown.length)} not shown)`)) : null,
+      positionNote(), kernelNote(), kernelEqual(k));
     root.append(notes({
       shows: 'One measure of concentration for the two layers, one point for each included subsystem, and the quartiles of the measure over the included subsystems.',
       read: [
@@ -1490,7 +1685,8 @@
     const shownUnits = shown.reduce((s, d) => s + d.n.units, 0);
     root.append(el('p', { class: 'caption' }, `${shown.length} of ${leaves.length} folders are shown; they hold ${fPct(shownUnits / rootNode.units)} of the units of ${rootNode.node}. Select a tile to make it the root. Hover a tile for its numbers.` + dimNote));
     root.append(el('details', null, el('summary', { class: 'small', text: 'Table of the shown tiles' }),
-      table(treeCols().concat([{ key: 'sub', label: 'subsystem page', cell: (x) => (rowByName(x.node) ? subLink(x.node, 'open') : '–') }]), shown.map((d) => d.n))));
+      table(treeCols().concat([{ key: 'sub', label: 'subsystem page', cell: (x) => (rowByName(x.node) ? subLink(x.node, 'open') : '–') }]), shown.map((d) => d.n))),
+      treeNotes());
     const ex = shown[0] && shown[0].n;
     root.append(notes({
       shows: 'A treemap of the folders under the root folder. Each tile is one folder. The data comes from the tree tables of KOTA, which give each folder its units and its Pony Factor on both layers.',
@@ -1695,7 +1891,8 @@
       table([{ key: 'affiliation', label: 'affiliation' }, { key: 'expert', label: 'expert rule', fmt: (x) => expLabel(x) },
         { key: 'p_tf', label: 'person-TF', num: true, fmt: fInt }, { key: 'f_tf', label: 'firm-TF', num: true, fmt: fInt },
         { key: 'ratio', label: 'ratio', num: true, fmt: (x) => fNum(x) }, { key: 'log2', label: 'log2 ratio', num: true, fmt: (x) => fNum(x) }],
-      kt.sort((a, b) => a.affiliation.localeCompare(b.affiliation) || (a.rule !== 'share') - (b.rule !== 'share') || (a.tau || 0) - (b.tau || 0))));
+      kt.sort((a, b) => a.affiliation.localeCompare(b.affiliation) || (a.rule !== 'share') - (b.rule !== 'share') || (a.tau || 0) - (b.tau || 0))),
+      kernelNote(), kernelEqual(kernelRow(), KWF));
     const sw = sweepFor();
     if (sw) {
       const xe = S.exp.startsWith('share') ? S.exp : defaultExp();
@@ -1729,8 +1926,23 @@
               tooltip: [{ field: 'name', title: 'subsystem' }, { field: 'x', title: expLabel(xe) }, { field: 'y', title: 'DOA rule' }, { field: 'units', format: ',', title: 'units' }] } },
         ] });
         root.append(el('p', { class: 'caption' }, `${fInt(pts.length)} included subsystems.` + (dropped ? ` ${fInt(dropped)} with a truck factor of 0 are not on the log axes.` : '')));
+        // positions among all subsystems of the rule, from the integer truck factors of the sweep
+        const all = rows().map((r) => ({ r, x: M[xi][r.i], y: M[yi][r.i] }));
+        setPositions(all, 'x', (o) => (isInt(o.x) ? o.x : null));
+        setPositions(all, 'y', (o) => (isInt(o.y) ? o.y : null));
+        const effKey = S.layer === 'person' ? 'p_eff' : 'f_eff', who = S.layer === 'person' ? 'persons' : 'firms';
+        const tl = all.filter((o) => inc.has(o.r.i)).sort((a, b) => b.r.units - a.r.units || a.r.i - b.r.i);
+        const shownT = tl.slice(0, tableLimit);
+        root.append(el('h3', { text: `${lab} of each included subsystem and its position among all subsystems of ${ruleLabel(S.rule)}` }),
+          table([{ key: 'name', label: 'subsystem', cell: (o) => subLink(o.r.name) },
+            { key: 'x', label: `${lab}, ${expLabel(xe)}`, num: true, cell: (o) => withPos(fInt(o.x), o.pos_x) },
+            { key: 'y', label: `${lab}, DOA rule`, num: true, cell: (o) => withPos(fInt(o.y), o.pos_y) },
+            { key: 'e', label: `equal-holders unit, ${who}`, cls: 'small', cell: (o) => withPos(equalHolders(o.r[effKey], who), posOf(o.r, effKey)) }], shownT,
+          { caption: `${shownT.length < tl.length ? `The ${fInt(shownT.length)} largest of` : 'All'} ${fInt(tl.length)} included subsystems, by units. The position compares each truck factor with the truck factors of all ${fInt(all.length)} subsystems of the rule under the same expert rule.` }),
+          tl.length > shownT.length ? el('p', { class: 'more' }, el('button', { type: 'button', onclick: () => { tableLimit += 200; render(); } }, `Show 200 more (${fInt(tl.length - shownT.length)} not shown)`)) : null);
       }
     }
+    root.append(meaningBlock(['tf', 'ratio', 'log2_ratio', 'eff']));
     root.append(notes({
       shows: 'How the truck factor changes with the expert rule. The share rule makes a holder an expert of a file when it holds at least τ of the units of the file. The DOA rule uses the Degree of Authorship from the history of the file.',
       read: [

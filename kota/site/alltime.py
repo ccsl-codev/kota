@@ -18,6 +18,17 @@ names of the rule; -1 is the kernel, -2 the code of deleted paths):
 ``mats`` and ``pairs`` have a row per subsystem for the affiliations of ``DETAIL_AFFS`` only; the
 other affiliations have the kernel row only (page size). Shares keep 3 significant digits.
 
+``subs`` also has ``rk_<column>`` for each column of ``RANKED``: the rank of the subsystem among
+all subsystems of the rule with an all-time row (``kota.metrics.position``, rank 1 = highest
+value, ties share a rank). The kernel row and the deleted paths have no rank. The ranks compare
+exact values: the integer counts as they are, HHI, effective holders and Gini from the integer
+token sums of ``contribution`` (``exact_sums``), and the ratio as a fraction of the two integer
+truck factors. A layer with no holder has no rank.
+
+Each ``fate`` table also has ``rk_<share>`` for the shares of ``FATE_COUNTS``: the rank of the
+subsystem among all subsystems of the rule with a row of the same layer and group, from the integer
+token counts of ``fate`` (count / ``units``). The kernel row and the deleted paths have no rank.
+
 ``holders`` (kernel-wide, the same under each rule) holds the largest firms by name and the largest
 persons as anonymous ranks only, with no id. Firms are indices into the release's firm list.
 """
@@ -27,9 +38,11 @@ from __future__ import annotations
 import json
 import math
 from collections import defaultdict
+from fractions import Fraction
 from pathlib import Path
 
 from kota.adapters.base import NON_FIRMS
+from kota.metrics.position import exact_values, ranks
 
 KERNEL = "(all)"
 DELETED_PATH = "(deleted path)"
@@ -48,8 +61,13 @@ METRIC_COLS = {
     "firm": [("tf", "truck_factor"), ("ef", "elephant_factor"), ("hhi", "hhi"), ("eff", "effective_holders"),
              ("gini", "gini"), ("holders", "holders"), ("ratio", "tf_ratio"), ("log2", "log2_ratio")],
 }
+RANKED = [f"{w}_{c}" for w in ("a", "s") for c in
+          ("p_tf", "p_pony", "p_hhi", "p_eff", "p_gini", "p_holders",
+           "f_tf", "f_ef", "f_hhi", "f_eff", "f_gini", "f_holders", "f_ratio", "f_log2")]
 FATE_COLS = [("h", "holders"), ("u", "units"), ("alive", "alive_share"), ("same", "same_firm_share"),
              ("other", "other_firm_share"), ("unaff", "unaffiliated_share"), ("none", "no_remover_share")]
+FATE_COUNTS = [("alive", "alive"), ("same", "same_firm"), ("other", "other_firm"), ("unaff", "unaffiliated"),
+               ("none", "no_remover")]
 
 
 def _lit(value: object) -> str:
@@ -79,6 +97,56 @@ def _push(t: dict, values: dict) -> None:
 
 def _table(cols: list[str]) -> dict:
     return {c: [] for c in cols}
+
+
+def _int(v) -> bool:
+    return isinstance(v, int) and not isinstance(v, bool)
+
+
+def exact_sums(con, contribution: str) -> dict:
+    """Per ``(rule, subsystem, layer, view)`` (view ``a`` all-time, ``s`` surviving): the number of
+    holders with at least 1 token, their tokens, the sum of the squared tokens and the sum of
+    ``i * tokens`` with the holders in ascending order of tokens (``i`` from 1). The firm layer
+    leaves out the non-firms, as the firm measures do."""
+    out = {}
+    for rule, sub, layer, w, n, total, sq, weighted in con.execute(f"""
+            WITH c AS (SELECT subsystem_rule AS r, subsystem AS s, layer AS l, holder AS h,
+                              CAST(added AS HUGEINT) AS a, CAST(alive AS HUGEINT) AS v
+                       FROM read_parquet({contribution}) WHERE layer = 'person' OR is_firm),
+            u AS (SELECT r, s, l, 'a' AS w, h, a AS u FROM c WHERE a > 0
+                  UNION ALL SELECT r, s, l, 's', h, v FROM c WHERE v > 0),
+            o AS (SELECT *, row_number() OVER (PARTITION BY r, s, l, w ORDER BY u, h) AS i FROM u)
+            SELECT r, s, l, w, count(*), sum(u), sum(u * u), sum(i * u) FROM o GROUP BY ALL""").fetchall():
+        out[(rule, sub, layer, w)] = (int(n), int(total), int(sq), int(weighted))
+    return out
+
+
+def exact_row(v: dict, sums: dict, rule: str, sub: str) -> dict:
+    """The exact value of each column of ``RANKED`` for one all-time row ``v`` (None: no value)."""
+    out: dict = {c: None for c in RANKED}
+    for w in ("a", "s"):
+        for layer, l, ints in (("person", "p", ("tf", "pony", "holders")), ("firm", "f", ("tf", "ef", "holders"))):
+            if not _int(v.get(f"{w}_{l}_holders")) or v[f"{w}_{l}_holders"] <= 0:
+                continue
+            for c in ints:
+                if _int(v.get(f"{w}_{l}_{c}")):
+                    out[f"{w}_{l}_{c}"] = v[f"{w}_{l}_{c}"]
+            x = sums.get((rule, sub, layer, w))
+            ex = exact_values(*x, {}) if x else None
+            for c in ("hhi", "eff", "gini"):
+                out[f"{w}_{l}_{c}"] = ex[c] if ex else None
+        p, f = out[f"{w}_p_tf"], out[f"{w}_f_tf"]
+        if p is not None and f is not None and f > 0:
+            out[f"{w}_f_ratio"] = Fraction(p, f)
+            out[f"{w}_f_log2"] = Fraction(p, f) if p > 0 else None
+    return out
+
+
+def fate_share(part, units) -> Fraction | None:
+    """A fate share as the fraction of two integer token counts (None: no integer count or no units)."""
+    if not (_int(part) and _int(units)) or units <= 0:
+        return None
+    return Fraction(part, units)
 
 
 def matrix(pairs: dict[tuple[str, str], int], is_firm: dict[str, bool], n_firms: int,
@@ -156,6 +224,8 @@ def alltime_view(con, run: Path, names: dict[str, list[str]], fid,
         for row in con.execute(f"SELECT subsystem_rule, subsystem, layer, {', '.join(mcols)} "
                                f"FROM read_parquet({P['metrics']})").fetchall():
             mrows[(row[0], row[1])][row[2]] = dict(zip(mcols, row[3:]))
+        sums = exact_sums(con, P["contribution"])
+        exact: dict = defaultdict(lambda: {c: [] for c in RANKED})
         for (rule, sub) in sorted(set(tot) | set(mrows)):
             t = rule_of(rule)
             i = _index(index[rule], sub) if t is not None else None
@@ -169,6 +239,12 @@ def alltime_view(con, run: Path, names: dict[str, list[str]], fid,
                     for c, src in cols:
                         v[f"{w}_{layer[0]}_{c}"] = m.get(f"{pre}_{src}")
             _push(t["subs"], v)
+            ex = exact_row(v, sums, rule, sub) if i >= 0 else {c: None for c in RANKED}
+            for c in RANKED:
+                exact[rule][c].append(ex[c])
+        for rule, ex in exact.items():
+            for c in RANKED:
+                rules[rule]["subs"]["rk_" + c] = ranks(ex[c])
         for rule, sub, *vals in con.execute(f"""
                 SELECT subsystem_rule, subsystem, removed, removed_firm_code, same_firm, same_firm_share,
                        same_person, no_remover FROM read_parquet({P['self_deletion']}) ORDER BY 1, 2""").fetchall():
@@ -176,14 +252,23 @@ def alltime_view(con, run: Path, names: dict[str, list[str]], fid,
             i = _index(index[rule], sub) if t is not None else None
             if i is not None:
                 _push(t["selfdel"], dict(zip(t["selfdel"], [i, *vals])))
+        fate_exact: dict = defaultdict(lambda: {k: [] for k, _ in FATE_COUNTS})
+        nf = len(FATE_COLS)
         for rule, sub, layer, grp, *vals in con.execute(f"""
-                SELECT subsystem_rule, subsystem, layer, "group", {', '.join(c for _, c in FATE_COLS)}
+                SELECT subsystem_rule, subsystem, layer, "group", {', '.join(c for _, c in FATE_COLS)},
+                       {', '.join(c for _, c in FATE_COUNTS)}
                 FROM read_parquet({P['fate']}) ORDER BY 1, 2""").fetchall():
             t = rule_of(rule)
             i = _index(index[rule], sub) if t is not None else None
             key = f"{layer}|{grp}"
             if i is not None and key in t["fate"]:
-                _push(t["fate"][key], dict(zip(t["fate"][key], [i, *vals])))
+                _push(t["fate"][key], dict(zip(t["fate"][key], [i, *vals[:nf]])))
+                ex = fate_exact[(rule, key)]
+                for (k, _), n in zip(FATE_COUNTS, vals[nf:]):
+                    ex[k].append(fate_share(n, vals[1]) if i >= 0 else None)
+        for (rule, key), ex in fate_exact.items():
+            for k, _ in FATE_COUNTS:
+                rules[rule]["fate"][key]["rk_" + k] = ranks(ex[k])
         pairs: dict = defaultdict(dict)
         is_firm: dict[str, bool] = {}
         shares: dict = {}

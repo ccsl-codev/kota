@@ -368,3 +368,262 @@ def test_unit_filter_rows_and_type_mix(tmp_path):
     types = rel["filetypes"]
     got = {names[i]: [(types[m[j]], m[j + 1]) for j in range(0, len(m), 2)] for i, m in enumerate(mix) if m}
     assert got == {"net": [("code", 100), ("header", 100)], "sound": [("code", 100)]}
+
+
+def _app_measures() -> list[str]:
+    js = (Path(site.__file__).parent / "app.js").read_text()
+    body = re.search(r"const MEAS = \{(.*?)\n  \};", js, re.S).group(1)
+    return re.findall(r"(\w+): \['", body)
+
+
+def test_every_measure_has_a_meaning_text():
+    meas = _app_measures()
+    assert set(meas) == {"hhi", "eff", "gini", "cr1", "cr4", "cr10", "tf", "pf"}
+    for m in meas:
+        assert content.MEANINGS["ef" if m == "pf" else m]
+    js = (Path(site.__file__).parent / "app.js").read_text()
+    rows = re.findall(r"^    \['(\w+)', '", js[js.index("const MEASURE_ROWS"):js.index("function measureTable")], re.M)
+    assert set(rows) <= set(content.MEANINGS)
+    assert "doi:10.2307/1926955" in content.MEANINGS["eff"]
+
+
+def test_meaning_texts_hold_no_judgement_word():
+    from kota import labels
+    texts = [*content.MEANINGS.values(), content.POSITION, content.EQUAL_HOLDERS, content.HOLDER_RULE]
+    assert labels.untraced(" ".join(texts)) == {}
+    for word in ("good", "bad", "worse", "better", "fragile", "alarming", "threshold"):
+        assert not re.search(rf"\b{word}\b", " ".join(texts), re.I)
+
+
+def _exact_hhi(units: list[int]):
+    from fractions import Fraction
+    t = sum(units)
+    return Fraction(sum(u * u for u in units), t * t)
+
+
+def test_bundle_ranks_every_measure_exactly(built):
+    out, _ = built
+    b = decode(out.read_text())
+    rel = b["releases"][0]
+    names = rel["names"]["maintainers-list"]
+    t = rel["subsystems"]["cregit-tokens|cregit-unify|orgdb-4.9|maintainers-list"]
+    for c in site.RANK_COLS:
+        assert len(t["rk_" + c]) == len(names)
+        assert all(isinstance(x, int) and 1 <= x <= len(names) for x in t["rk_" + c])
+    assert names == ["net", "sound", "tiny"]
+    assert t["rk_p_hhi"] == [3, 2, 1] and t["rk_p_eff"] == [1, 2, 3]
+    assert t["rk_p_gini"] == [1, 2, 3]
+    assert t["rk_p_tf"] == [1, 1, 1] and t["rk_f_tf"] == [1, 2, 2]
+    assert t["rk_p_cr10"] == [3, 2, 1]
+    firm = {}
+    for sub, (n, scale) in {"net": (30, 900), "sound": (12, 50), "tiny": (3, 10)}.items():
+        _, firms, _, _ = _holders(sub, n, scale)
+        firm[sub] = _exact_hhi([firms[f] for f in FIRMS])
+    order = sorted(firm.values(), reverse=True)
+    assert t["rk_f_hhi"] == [1 + order.index(firm[s]) for s in names]
+    assert t["rk_f_eff"] == [len(names) - r + 1 for r in t["rk_f_hhi"]]
+    assert "rk_p_hhi" not in rel["kernel"]["cregit-tokens|cregit-unify|orgdb-4.9|maintainers-list"]
+
+
+def test_a_layer_with_no_holder_has_no_rank():
+    row = {"p_holders": 0, "p_tf": 0, "pony": 0, "p_major": 0}
+    assert site.exact_measures(row, "p", {"x_n": 0, "x_total": 0, "x_sum_sq": 0, "x_weighted": 0,
+                                          "x_top1": 0, "x_top4": 0, "x_top10": 0}) == {}
+    row = {"f_holders": 2, "f_tf": 1, "f_ef": 1, "f_major": True}
+    got = site.exact_measures(row, "f", None)
+    assert got == {"f_tf": 1, "f_ef": 1}
+
+
+def test_page_shows_position_equal_holders_and_meaning(built):
+    out, _ = built
+    html = out.read_text()
+    b = decode(html)
+    assert b["text"]["meanings"] == content.MEANINGS
+    assert b["text"]["position"] == content.POSITION
+    assert b["text"]["equal_holders"] == content.EQUAL_HOLDERS
+    assert b["text"]["holder_rule"] == content.HOLDER_RULE
+    assert "Holders with 0 units are dropped" in content.HOLDER_RULE
+    v = html[html.index("V.measures = (root)"):html.index("// ---- heat tree ----")]
+    for part in ("What this value means", "meaningList(", "posOf(x, pk)", "posOf(x, fk)", "equalHolders(x.p_eff",
+                 "equalHolders(x.f_eff", "positionNote()"):
+        assert part in v
+    s = html[html.index("V.subsystem = (root)"):html.index("V.measures = (root)")]
+    for part in ("measureTable(r)", "Equal-holders unit", "equalHolders(r.p_eff", "equalHolders(r.f_eff",
+                 "positionNote()", "What these values mean", "meaningList("):
+        assert part in s
+    m = html[html.index("function measureTable"):html.index("function typeMixBlock")]
+    assert "position, persons" in m and "position, firms" in m and "fPos(posAny(r, c))" in m
+
+
+def test_built_page_passes_the_label_scan(built):
+    from kota import labels
+    assert labels.main([str(built[0])]) == 0
+
+
+def test_bundle_ranks_the_firm_coverage_exactly(built):
+    from fractions import Fraction
+    rel = decode(built[0].read_text())["releases"][0]
+    t = rel["subsystems"]["cregit-tokens|cregit-unify|orgdb-4.9|maintainers-list"]
+    cov = [Fraction(u, a) for u, a in zip(t["f_units"], t["units"])]
+    order = sorted(cov, reverse=True)
+    assert t["rk_coverage"] == [1 + order.index(c) for c in cov]
+    row = {"f_holders": 2, "f_tf": 1, "f_ef": 1, "f_units": 3, "x_f_units_all": 4}
+    assert site.exact_measures(row, "f", None)["coverage"] == Fraction(3, 4)
+    assert "coverage" not in site.exact_measures({**row, "x_f_units_all": 0}, "f", None)
+    assert "coverage" not in site.exact_measures({**row, "f_units": 3.0}, "f", None)
+
+
+def _page_code() -> str:
+    return site.app_script()
+
+
+def _view(code: str, start: str, end: str) -> str:
+    return code[code.index(start):code.index(end)]
+
+
+def test_every_meaning_id_of_the_page_has_a_text_and_a_name():
+    code = _page_code()
+    lists = re.findall(r"(?:meaningList|meaningBlock)\(\[([^\]]*)\]", code)
+    lists += re.findall(r"const (?:MAIN|AT)_MEANINGS = \[([^\]]*)\]", code)
+    ids = {i for body in lists for i in re.findall(r"'(\w+)'", body)}
+    assert {"coverage", "ratio", "log2_ratio", "reversed", "top1_commits", "trailer_ef", "self_review",
+            "pf_folder", "top_tree_share", "top10_share", "alltime"} <= ids
+    assert ids <= set(content.MEANINGS)
+    assert set(content.MEANINGS) == set(content.MEANING_NAMES)
+    # each measure name of the subsystem page table and of the History tables has its meaning id
+    assert {"tf", "ef", "major", "hhi", "eff", "gini", "cr1", "cr4", "cr10", "coverage", "ratio", "log2_ratio",
+            "reversed", "units", "holders"} <= set(re.findall(r"'(\w+)'", re.search(
+                r"const MAIN_MEANINGS = \[([^\]]*)\]", code).group(1)))
+    assert "firm coverage" in content.MEANING_NAMES.values()
+
+
+def test_new_texts_hold_no_judgement_word_and_no_limit_word():
+    from kota import labels
+    texts = [*content.MEANINGS.values(), *content.MEANING_NAMES.values(), content.KERNEL_POSITION,
+             content.SELECTION_POSITION, content.DECIMAL_ONLY, content.FOLDER_POSITION, content.POSITION]
+    assert labels.untraced(" ".join(texts)) == {}
+    for word in ("good", "bad", "worse", "better", "fragile", "alarming", "threshold", "band", "cut", "healthy",
+                 "risky", "oligopoly", "dominant", "concentrated"):
+        assert not re.search(rf"\b{word}\b", " ".join(texts), re.I), word
+
+
+def test_bundle_carries_the_position_texts(built):
+    b = decode(built[0].read_text())
+    for k, v in (("meaning_names", content.MEANING_NAMES), ("kernel_position", content.KERNEL_POSITION),
+                 ("selection_position", content.SELECTION_POSITION), ("decimal_only", content.DECIMAL_ONLY),
+                 ("folder_position", content.FOLDER_POSITION)):
+        assert b["text"][k] == v
+
+
+def test_overview_shows_positions_equal_holders_and_meanings():
+    v = _view(_page_code(), "V.overview = (root)", "function sortRows")
+    for c in ("p_tf", "f_tf", "ratio", "log2_ratio", "pony", "f_ef", "coverage", "f_hhi", "f_cr1"):
+        assert f"pc('{c}'" in v, c
+    assert "withPos(equalHolders(r.f_eff, 'firms'), posAny(r, 'f_eff'))" in v and "meaningBlock([" in v
+    tiles = _view(_page_code(), "function selectionTiles", "V.overview = (root)")
+    assert "equalHolders(a.neff, 'firms')" in tiles and "kernelEqual(k)" in tiles
+    assert "B.text.selection_position" in tiles and "kernelNote()" in tiles
+
+
+def test_measures_view_lists_every_included_subsystem():
+    v = _view(_page_code(), "V.measures = (root)", "// ---- heat tree ----")
+    assert "POS_SHOW" not in v and "slice(0, 50)" not in v
+    assert "sorted.slice(0, tableLimit)" in v and "Show 200 more" in v and "kernelNote()" in v
+
+
+def test_expert_page_shows_positions_equal_holders_and_meanings():
+    v = _view(_page_code(), "V.expert = (root)", "// ---- method ----")
+    assert "setPositions(all, 'x'" in v and "setPositions(all, 'y'" in v and "isInt(o.x)" in v
+    assert "withPos(fInt(o.x), o.pos_x)" in v and "withPos(fInt(o.y), o.pos_y)" in v
+    assert "equalHolders(o.r[effKey], who)" in v and "kernelNote()" in v and "kernelEqual(kernelRow(), KWF)" in v
+    assert "meaningBlock(['tf'" in v and "Show 200 more" in v
+
+
+def test_subsystem_sections_show_positions_and_meanings():
+    code = _page_code()
+    m = _view(code, "function measureTable", "function typeMixBlock")
+    assert "pos('coverage')" in m and "pos('ratio')" in m and "pos('log2_ratio')" in m
+    h = _view(code, "function historySection", "// ---- subsystem page: patch flow ----")
+    for view in ("ages", "activity", "trailers", "self_review"):
+        assert f"histRowsPos(h, '{view}'" in h, view
+    assert "frac(x.cu, x.ca)" in h and "frac(x.tc, x.kc)" in h and "frac(x.same, x.pairs)" in h
+    assert h.count("meaningBlock([") == 3 and "meaningList(['self_review'])" in h
+    assert "equalHolders(x.pe, 'persons')" in h and "B.text.decimal_only" in h
+    f = _view(code, "function flowSection", "// ---- subsystem page: releases compared ----")
+    assert "flowPositions(x.t)" in f and "equalHolders(o.effective_holders" in f and "meaningBlock([" in f
+    c = _view(code, "function compareSection", "// ---- measures across the selection ----")
+    assert "withPos(fmt(p.row[k]), posAny(p.row, k, p.list))" in c and "'p_eff', 'equal-holders unit, persons'" in c
+    assert "treeNotes()" in _view(code, "V.subsystem = (root)", "V.measures = (root)")
+    assert "treeNotes()" in _view(code, "V['heat-tree'] = (root)", "// ---- organizations ----")
+    t = _view(code, "function treeIndex", "const pfColour")
+    assert "setPositions(list, 'person_pf'" in t and "n.firm_holders > 0" in t
+
+
+def test_history_and_patch_flow_pages_show_the_notes():
+    code = _page_code()
+    h = _view(code, "function historyPage", "// ---- Subsystem page section ----")
+    assert "atMeasureTable(s, x.t), atEqual(s, 'kernel-wide'), kernelNote()" in h and "meaningBlock(AT_MEANINGS)" in h
+    s = _view(code, "function atSubsTable", "// ---- method text")
+    for c in ("a_p_tf", "s_p_tf", "a_f_tf", "s_f_tf", "a_p_pony", "a_f_ef", "a_f_hhi", "a_f_log2"):
+        assert f"pc('{c}'" in s, c
+    assert "rows.slice(0, 50)" not in s and "Show 200 more" in s
+    assert "ratio (firm-TF / person-TF)" not in code and "The ratio is firm-TF / person-TF" not in code
+    sub = code[code.index("function subsystemHistory"):]
+    assert "atTiles(s, sd, x.t), atMeasureTable(s, x.t)" in sub and "meaningList(['alltime', 'tokens', 'self_deletion', 'fate'])" in sub
+    tiles = _view(code, "function atSharePos", "function atMatrix")
+    assert "frac(a.deleted[j], a.added[j])" in tiles and "frac(a.same_firm[j], a.firm_code[j])" in tiles
+    st = _view(code, "V.subsystem = (root)", "typeMixBlock(r));")
+    for c in ("p_tf", "f_tf", "ratio", "log2_ratio", "pony", "f_ef", "coverage"):
+        assert f"posAny(r, '{c}')" in st, c
+    p = _view(code, "function releaseStats", "function patchflowPage")
+    assert "kernelNote()" in p and "meaningList(['top10_share'])" in p
+
+
+def test_history_views_carry_the_integer_inputs(tmp_path):
+    run = make_run(tmp_path / "runs")
+    d = run / "history-views"
+    base = {**KEYS, "affiliation": "orgdb-4.9", "expert_rule": "share", "tau": 0.05, "subsystem_rule": "maintainers-list"}
+    _write(d / "ages" / "orgdb-4.9" / "cregit-tokens.parquet", [
+        {**base, "age_slice": "last 1 year", "slice_order": 1, "slice_start": None, "slice_end": None, "subsystem": sub,
+         "layer": layer, "units_all": 10, "units_kept": 7 if layer == "firm" else 10, "subsystem_share": 0.5,
+         "truck_factor": 1, "pony_factor": 1, "coverage": 0.7, "top_firm": "acme" if layer == "firm" else None,
+         "top_firm_share": 0.9, "holders_kept": 2, "effective_holders": 1.6 if layer == "firm" else 2.0}
+        for sub in ("(all)", "net") for layer in ("person", "firm")])
+    act = {"release": "vt", "identity": "cregit-unify", "affiliation": "orgdb-4.9", "granularity": "year",
+           "subsystem_rule": "maintainers-list", "subsystem": "net"}
+    _write(d / "activity" / "orgdb-4.9" / "yearly.parquet", [
+        {**act, "period_start": "2025-01-01", "layer": layer, "commits": 9, "commits_kept": 8 if layer == "firm" else 9,
+         "active_holders": 3, "top1_share": 0.625} for layer in ("person", "firm")])
+    _write(d / "activity" / "orgdb-4.9" / "top_yearly.parquet", [
+        {**act, "period_start": "2025-01-01", "layer": "firm", "rank": 1, "commits": 5, "share": 0.625, "firm": "acme"}])
+    for f in ("yearly", "top_yearly"):
+        p = d / "activity" / "orgdb-4.9" / f"{f}.parquet"
+        with duckdb.connect() as con:
+            con.execute(f"COPY (SELECT * REPLACE (period_start::DATE AS period_start) FROM '{p}') TO '{p}.t' (FORMAT parquet)")
+        Path(f"{p}.t").replace(p)
+    out = tmp_path / "x.html"
+    site.build(["vt"], out, [tmp_path / "runs"], mirror=None)
+    h = block(out.read_text(), "kota-history", "vt")
+    ages = h["ages"]["cregit-tokens|cregit-unify|orgdb-4.9|maintainers-list"]
+    assert ages["cu"] == [7, 7] and ages["ca"] == [10, 10] and ages["fe"] == [1.6, 1.6] and ages["pe"] == [2.0, 2.0]
+    a = h["activity"]["cregit-unify|orgdb-4.9|maintainers-list"]
+    assert a["tc"] == [5] and a["kc"] == [8] and a["f1"] == [0.625]
+
+
+def test_page_ranks_the_fate_shares_and_the_patch_flow_concentration():
+    code = _page_code()
+    fate = _view(code, "function fatePos", "function atHolders")
+    assert "exactPositions(tab['rk_' + k].map((v) => (isNum(v) ? -v : null)))" in fate
+    assert "withPos(fPct(x[k]), fatePos(x._tab, i, k))" in fate
+    sub = code[code.index("function subsystemHistory"):]
+    assert "fate of leavers' code have no position" not in sub
+    f = _view(code, "function flowSection", "// ---- subsystem page: releases compared ----")
+    assert "!c.startsWith('rk_')" in f and "pos[c] ? withPos(flowCell(o[c]), pos[c][o._j])" in f
+    assert "the list stops at 50 owners has no position" in f
+    assert "x.startsWith('rk_')" in f and "isNum(t[rc][j]) ? -t[rc][j] : null" in f
+    assert "patches: (t, j) => t.patches[j], trees: (t, j) => t.trees[j]" in f
+    h = _view(code, "function historySection", "// ---- subsystem page: patch flow ----")
+    assert "{ u: (x) => x.u, ph: (x) => x.ph, fh: (x) => x.fh," in h
+    assert "{ c: (x) => x.c, pa: (x) => x.pa, fa: (x) => x.fa," in h
+    assert "{ n: (x) => x.n, ph: (x) => x.ph, fh: (x) => x.fh," in h
+    assert h.count("and the equal-holders values have no position") == 2

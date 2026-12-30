@@ -33,7 +33,13 @@ until the bounds of the value have the same sign.
 | `kota/metrics/core.py:181`, `elephant_factor` | `cum >= share * total` (float product) | `cum * d >= n * total`, with `n / d` = `share` | Same result for integer units below 2^53. Exact beyond that. The Pony Factor is the person-layer Elephant Factor, so it is exact too. `patchflow._conc` and `trailers._concentration` call this function. |
 | `kota/stages/tree_names.py:116`, `name_trees` | `count / len(files) >= MIN_SHARE` | `count * d >= n * len(files)`, with `n / d` = `MIN_SHARE` = 1/20 | Same result for every practical tree size. A `Fraction` limit (for example 1/3) is now exact. The `share` column stays a rounded float for display. |
 | `kota/stages/orgs.py:249`, `subsystems_<rule>` of `org_summary` | SQL `share >= 0.05`, where `share` is a DOUBLE of `tokens / sum(tokens)` | SQL `sub_tokens > 0 AND tokens * d >= n * sub_tokens`, on BIGINT tokens and their subsystem sum | Same result at practical sizes. The test no longer reads the DOUBLE share. |
-| `kota/site/app.js:282`, `selectionAgg` (site Elephant Factor of a selection) | Float shares `u / tot` added in `half`, stop at `half >= 0.5` | Integer `cum` of the firm units, stop at `2 * cum >= tot` | Changes the count when the top firms hold exactly 1/2 and the float sum stays below 0.5. Example: units 36, 23, 22, 22, 21, 17, 12, 6, 3 gave 4, now 3, as `elephant_factor` gives. |
+| `kota/site/app.js:341`, `selectionAgg` (site Elephant Factor of a selection) | Float shares `u / tot` added in `half`, stop at `half >= 0.5` | Integer `cum` of the firm units, stop at `2 * cum >= tot` | Changes the count when the top firms hold exactly 1/2 and the float sum stays below 0.5. Example: units 36, 23, 22, 22, 21, 17, 12, 6, 3 gave 4, now 3, as `elephant_factor` gives. |
+| `kota/metrics/position.py`, `positions` (rank and percentile of a subsystem among the subsystems of its rule, `rk_*` columns of `kota/site/build.py`) | New | Values are ints or `Fraction`s; a float raises `TypeError`. HHI, effective holders, Gini and CR-k come from integer unit sums of the holder table (`exact_values`), not from the stored floats. Ties are exact equality. `intRanks` in `kota/site/app.js` ranks the integer truck factor of another expert rule the same way | The site shows the rank, the tie size and the percentile `(lower + equal / 2) / n`; the percentile is rounded for display only. |
+| `kota/site/build.py`, `exact_measures` (`rk_coverage`) | New | Firm coverage as the `Fraction` firm units kept / all firm units, from the integer columns of the measure table, not from the stored `coverage` | Same rank and tie rules as above. |
+| `kota/site/alltime.py`, `exact_sums` and `exact_row` (`rk_*` columns of the all-time rows) | New | HHI, effective holders and Gini of the all-time and surviving tokens from HUGEINT sums of `contribution` (holders with at least 1 token, firm layer without the non-firms); truck factor, Pony Factor, Elephant Factor and holders as integers; the ratio and the log2 ratio as the `Fraction` person-TF / firm-TF | The History page and the subsystem page show the rank of each subsystem among all subsystems of the rule with an all-time row. |
+| `kota/site/alltime.py`, `fate_share` (`rk_*` columns of the fate rows) | New | Each fate share as the `Fraction` of two BIGINT token counts of `fate` (alive, same firm, other firm, non-firm, no remover / tokens added) | The subsystem page shows the rank of each fate share among all subsystems of the rule with a row of the same layer and group. |
+| `kota/site/build.py`, `flow_exact` and `flow_ranks` (`rk_*` columns of the patch flow `authority` rows) | New | Top share as the `Fraction` largest kept owner patches / `holder_patches`; HHI as the `Fraction` sum of the squared kept owner patches / `holder_patches`^2 and effective holders as its inverse, only when the kept owners of `owner_shares` (50 owners at most) sum to `holder_patches` | The ranks are computed before the build drops `owner_shares` (it holds person ids). A row where the list stops at 50 owners has no HHI and no effective-holders rank. |
+| `kota/site/app.js`, `exactPositions` (positions computed in the page) | New | A value is an integer or a fraction `[numerator, denominator]` of integers; the order compares `BigInt` cross products; a float raises `TypeError`. Used for the ratio and the log2 ratio, the truck factors of the expert-rule sweep, the age slices (truck factors, Pony Factor, firm coverage as units kept / all firm units), the yearly share of the top firm (top firm commits / firm commits), the trailers (persons and firms with 50%), the self-review share (same firm / firm pairs), the patch flow rows (patches, trees, truck factor, Elephant Factor, holders, top tree share as top tree patches / patches) and the folder PF of the tree tables | Values that the run tables hold as decimals only (for example the share of the largest firm of a slice, the trailer top share, the patch flow same-firm share) get no position; the page says so. |
 
 ## Comparisons that were already exact (kept)
 
@@ -43,7 +49,7 @@ until the bounds of the value have the same sign.
 | `kota/stages/tree.py:38`, `pf_class` and `_class_sql` | Class of an integer Pony Factor | Integer comparisons. |
 | `kota/adapters/subsystem.py` (adaptive rules) | Units against `min_units`, `max_units`, `hard_max_units` | Integer comparisons. |
 | `kota/adapters/identity.py:319` | `20 * min(...) < 7 * (...)` prefilter | Integer comparison. |
-| `kota/site/app.js:168`, `:188` | `reversed` is `p_tf < f_tf` | Integer comparison. |
+| `kota/site/app.js:168`, `:247` | `reversed` is `p_tf < f_tf` | Integer comparison. |
 
 ## Comparisons that stay floats (kept, with reason)
 
@@ -51,9 +57,9 @@ until the bounds of the value have the same sign.
 | --- | --- | --- |
 | `kota/adapters/identity.py:322`, `PiloneAlias2026` | Levenshtein ratio `>= 0.9`, `>= 0.7`, Jaro-Winkler `> 0.9` | Not a measure. The alias rule replicates the float results of the python-Levenshtein library that the reference code uses. An exact test can merge other aliases than the reference. |
 | `kota/adapters/identity.py:239`, `jaro_winkler` | `sim > 0.7` inside Jaro-Winkler | Same reason: part of the replicated library function. |
-| `kota/site/build.py:222` | `abs(coalesce(tau, 0.05) - 0.05) < 1e-9` | Not a measure limit. It selects the stored rows of the default τ. The stored τ is `float(0.05)`, so the test finds exactly those rows. |
+| `kota/site/build.py:227` | `abs(coalesce(tau, 0.05) - 0.05) < 1e-9` | Not a measure limit. It selects the stored rows of the default τ. The stored τ is `float(0.05)`, so the test finds exactly those rows. |
 | `kota/site/flowview.py:147`, `_author_firms` | `round(share * patches)` | Fallback for old tables that hold only a DOUBLE share. `round` gives back the integer count, as the float error is far below 0.5 for any patch count below 2^50. Newer tables hold the integer counts, and the code reads them first. |
-| `kota/site/app.js:1031`, `lorenzChart` | `x < 1 - z` | Chart zoom cut of display points. Not a measure. |
+| `kota/site/app.js:1131`, `lorenzChart` | `x < 1 - z` | Chart zoom cut of display points. Not a measure. |
 | `kota/site/pfview.js:179` | `pct > 55` | Colour of a chart node. Not a measure. |
 | `kota/stages/*` (`mem_available_gb() < min_available_gb`), `kota/stages/blame.py:188-190` | Memory and time guards | Not measures. |
 | `kota/adapters/adaptive_report.py:73`, `quantile` | Index `int(q * (len(s) - 1) + 0.5)` | Not a limit test. It picks a quantile of the subsystem sizes for a report. For q in {0.1, 0.25, 0.5, 0.75, 0.9} and at most 100000 sizes, the index is the one that exact arithmetic gives. |
@@ -64,6 +70,6 @@ until the bounds of the value have the same sign.
 These values are shares that the tables and the site show. No limit test reads them:
 `share`, `share_firm`, `top_share`, `top1_share`, `top_firm_share`, `person_top_share`,
 `firm_top_share`, `subsystem_share`, `coverage`, `hhi`, `effective_holders`, `gini`, the
-Lorenz curve, `major_density`, `minor_density`, CR1, CR4 and CR10 (`kota/site/build.py:298`),
+Lorenz curve, `major_density`, `minor_density`, CR1, CR4 and CR10 (`kota/site/build.py:311`),
 the history shares (`deleted_share`, `alive_share`, `same_firm_share` and others), the
 trailer shares, the release shares and `in_band_units` of `adaptive_report`.

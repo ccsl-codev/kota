@@ -69,6 +69,7 @@ import os
 import re
 import subprocess
 import sys
+from fractions import Fraction
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -78,6 +79,7 @@ import duckdb
 from kota import __version__
 from kota.adapters.base import NON_FIRMS
 from kota.metrics.core import EXPERT_THRESHOLD, SHARE_RULE
+from kota.metrics.position import exact_values, ranks
 
 from kota.site import content
 from kota.site.alltime import alltime_view
@@ -110,6 +112,9 @@ SUB_COLS = ["files", "units", "p_holders", "f_holders", "f_units", "coverage", "
             "f_ef", "p_hhi", "f_hhi", "p_gini", "f_gini", "p_eff", "f_eff", "p_major", "f_major",
             "p_cr1", "p_cr4", "p_cr10", "f_cr1", "f_cr4", "f_cr10"]
 PSEUDO_COLS = ["x_" + n.replace("-", "_") for n in sorted(NON_FIRMS)]
+CR_K = (1, 4, 10)
+RANK_COLS = ["p_tf", "f_tf", "pony", "f_ef", "p_major", "f_major", "p_hhi", "f_hhi", "p_eff", "f_eff",
+             "p_gini", "f_gini", "p_cr1", "p_cr4", "p_cr10", "f_cr1", "f_cr4", "f_cr10", "coverage"]
 HISTORY_RULES = ("maintainers-section", "maintainers-list", "top-dir-2")
 FULL_ATTRIBUTION = "cregit-tokens"
 SELF_REVIEW = ("Reviewed-by", "Acked-by")
@@ -272,13 +277,18 @@ def subsystem_names(con) -> dict[str, list[str]]:
 
 def subsystem_tables(con, names: dict[str, list[str]], suffix: str = "") -> tuple[dict, dict]:
     """Per combination and rule: the columns of ``SUB_COLS`` aligned to ``names[rule]`` and the
-    kernel-wide ``(all)`` row. ``suffix`` ends every key (``#code`` for a unit filter)."""
+    kernel-wide ``(all)`` row. ``suffix`` ends every key (``#code`` for a unit filter).
+
+    Each column ``c`` of ``RANK_COLS`` also has ``rk_<c>``: the rank of each subsystem among all
+    subsystems of the rule in the key (``kota.metrics.position``, rank 1 = highest value, ties
+    share a rank). The ranks compare exact values: integer counts, HHI, effective holders,
+    Gini and CR-k from integer unit sums, and the firm coverage from integer units. A subsystem with no holder on a layer has no rank."""
     keys = ", ".join(f"p.{k}" for k in KEYS)
     join = " AND ".join(f"p.{k} = f.{k}" for k in (*KEYS, "subsystem_rule", "subsystem"))
     rows = _rows(con, f"""
         SELECT {keys}, p.subsystem_rule AS rule, p.subsystem AS name, p.files,
                p.units_all AS units, p.holders_kept AS p_holders, f.holders_kept AS f_holders,
-               f.units_kept AS f_units, f.coverage, p.truck_factor AS p_tf, f.truck_factor AS f_tf,
+               f.units_kept AS f_units, f.units_all AS x_f_units_all, f.coverage, p.truck_factor AS p_tf, f.truck_factor AS f_tf,
                p.elephant_factor AS pony, f.elephant_factor AS f_ef, p.hhi AS p_hhi, f.hhi AS f_hhi,
                p.gini AS p_gini, f.gini AS f_gini, p.effective_holders AS p_eff,
                f.effective_holders AS f_eff, p.major_owners AS p_major, f.major_owners AS f_major
@@ -291,12 +301,17 @@ def subsystem_tables(con, names: dict[str, list[str]], suffix: str = "") -> tupl
             WITH r AS (
               SELECT {', '.join(KEYS)}, subsystem_rule, subsystem, layer,
                      CASE WHEN layer = 'firm' THEN share_firm ELSE share END AS s,
+                     CAST(units AS HUGEINT) AS u,
                      row_number() OVER (PARTITION BY {', '.join(KEYS)}, subsystem_rule, subsystem, layer
-                                        ORDER BY units DESC, holder) AS rk
+                                        ORDER BY units DESC, holder) AS rk,
+                     row_number() OVER (PARTITION BY {', '.join(KEYS)}, subsystem_rule, subsystem, layer
+                                        ORDER BY units, holder) AS ra
               FROM h WHERE units > 0 AND (layer = 'person' OR share_firm IS NOT NULL))
             SELECT {', '.join(KEYS)}, subsystem_rule, subsystem, layer,
                    sum(s) FILTER (rk <= 1) AS cr1, sum(s) FILTER (rk <= 4) AS cr4,
-                   sum(s) FILTER (rk <= 10) AS cr10
+                   sum(s) FILTER (rk <= 10) AS cr10,
+                   count(*) AS x_n, sum(u) AS x_total, sum(u * u) AS x_sum_sq, sum(ra * u) AS x_weighted,
+                   {', '.join(f'coalesce(sum(u) FILTER (rk <= {k}), 0) AS x_top{k}' for k in CR_K)}
             FROM r GROUP BY ALL"""):
             cr[(r["attribution"], r["identity"], r["affiliation"], r["subsystem_rule"],
                 r["subsystem"], r["layer"])] = r
@@ -309,6 +324,7 @@ def subsystem_tables(con, names: dict[str, list[str]], suffix: str = "") -> tupl
     cols = SUB_COLS + PSEUDO_COLS
     out: dict[str, dict] = {}
     kernel: dict[str, dict] = {}
+    exact: dict[str, dict] = {}
     for r in rows:
         k = (r["attribution"], r["identity"], r["affiliation"], r["rule"], r["name"])
         for layer, src in (("p", cr.get((*k, "person"), {})), ("f", cr.get((*k, "firm"), {}))):
@@ -328,7 +344,38 @@ def subsystem_tables(con, names: dict[str, list[str]], suffix: str = "") -> tupl
         i = index[r["rule"]][r["name"]]
         for c in cols:
             t[c][i] = _num(r.get(c), 3)
+        ex = exact.setdefault(key, {c: [None] * n for c in RANK_COLS})
+        for layer, src in (("p", cr.get((*k, "person"))), ("f", cr.get((*k, "firm")))):
+            for c, v in exact_measures(r, layer, src).items():
+                ex[c][i] = v
+    for key, ex in exact.items():
+        for c in RANK_COLS:
+            out[key]["rk_" + c] = ranks(ex[c])
     return out, kernel
+
+
+def exact_measures(r: dict, layer: str, src: dict | None) -> dict:
+    """The exact value of each measure of ``RANK_COLS`` of one layer (``p`` or ``f``) of a row:
+    the integer counts as they are, the share measures from the integer unit sums of ``src``, and
+    on the firm layer the firm coverage as firm units / all units of the firm layer. A layer with
+    no holder has no value."""
+    holders = r.get(f"{layer}_holders")
+    if not isinstance(holders, int) or holders <= 0:
+        return {}
+    ints = {"p": ("p_tf", "pony", "p_major"), "f": ("f_tf", "f_ef", "f_major")}[layer]
+    out = {c: r[c] for c in ints if _int(r.get(c))}
+    vals = None if not src else exact_values(
+        src["x_n"], src["x_total"], src["x_sum_sq"], src["x_weighted"],
+        {k: src[f"x_top{k}"] for k in CR_K})
+    for m, v in (vals or {}).items():
+        out[f"{layer}_{m}"] = v
+    if layer == "f" and _int(r.get("f_units")) and _int(r.get("x_f_units_all")) and r["x_f_units_all"] > 0:
+        out["coverage"] = Fraction(r["f_units"], r["x_f_units_all"])
+    return out
+
+
+def _int(v) -> bool:
+    return isinstance(v, int) and not isinstance(v, bool)
 
 
 def firm_units(con, names: dict[str, list[str]], ids: dict[str, int] | None = None,
@@ -733,9 +780,20 @@ def _idx(index: dict[str, int], sub: str) -> int | None:
     return -1 if sub == KERNEL else index.get(sub)
 
 
+def _optional(con, p: Path):
+    """``c(name)``: the column ``name`` of the parquet file ``p``, or NULL when an older table has no
+    such column."""
+    cols = set(_columns(con, f"read_parquet({_lit(p)})"))
+    return lambda name: f'"{name}"' if name in cols else "NULL"
+
+
 def history_views(con, run: Path, names: dict[str, list[str]], firm_ids: dict[str, int]) -> tuple[dict, list[str]]:
     """Age slices, yearly activity, trailers and self-review of ``history-views/`` per
-    combination and rule, one row per subsystem (index into ``names[rule]``, -1 for the kernel)."""
+    combination and rule, one row per subsystem (index into ``names[rule]``, -1 for the kernel).
+
+    The integer counts that the page needs for exact positions come with the rows: the firm units
+    kept and all firm units of a slice (``cu``, ``ca``), the commits of the top firm and of all
+    firms of a year (``tc``, ``kc``). ``pe`` and ``fe`` are the effective holders (display only)."""
     root = run / "history-views"
     index = {rule: {n: i for i, n in enumerate(ns)} for rule, ns in names.items()}
     out: dict = {"ages": {}, "slices": {}, "activity": {}, "trailers": {}, "self_review": {},
@@ -745,6 +803,7 @@ def history_views(con, run: Path, names: dict[str, list[str]], firm_ids: dict[st
     for p in sorted(root.glob(f"ages/*/{FULL_ATTRIBUTION}.parquet")):
         aff = p.parent.name
         srcs.append(_rel(p, run))
+        opt = _optional(con, p)
         rows = con.execute(f"""
             SELECT attribution, identity, subsystem_rule, subsystem, slice_order, age_slice,
                    slice_start, slice_end,
@@ -753,12 +812,15 @@ def history_views(con, run: Path, names: dict[str, list[str]], firm_ids: dict[st
                    max(pony_factor) FILTER (layer = 'person'), max(coverage) FILTER (layer = 'firm'),
                    max(top_firm) FILTER (layer = 'firm'), max(top_firm_share) FILTER (layer = 'firm'),
                    max(holders_kept) FILTER (layer = 'person'),
-                   max(holders_kept) FILTER (layer = 'firm')
+                   max(holders_kept) FILTER (layer = 'firm'),
+                   max({opt('units_kept')}) FILTER (layer = 'firm'), max(units_all) FILTER (layer = 'firm'),
+                   max({opt('effective_holders')}) FILTER (layer = 'person'),
+                   max({opt('effective_holders')}) FILTER (layer = 'firm')
             FROM read_parquet({_lit(p)})
             WHERE coalesce(expert_rule, {_lit(SHARE_RULE)}) = {_lit(SHARE_RULE)}
             GROUP BY ALL ORDER BY 3, 4, 5""").fetchall()
         for (a, ident, rule, sub, so, label, s0, s1, u, sh, ptf, ftf, pony, cov, tf, tfs,
-             ph, fh) in rows:
+             ph, fh, cu, ca, pe, fe) in rows:
             if rule not in index:
                 continue
             i = _idx(index[rule], sub)
@@ -767,55 +829,62 @@ def history_views(con, run: Path, names: dict[str, list[str]], firm_ids: dict[st
             out["slices"].setdefault(str(so), {"label": label, "start": str(s0)[:10] if s0 else None,
                                                "end": str(s1)[:10] if s1 else None})
             t = out["ages"].setdefault(_key(a, ident, aff, rule), {c: [] for c in (
-                "i", "sl", "u", "sh", "ptf", "ftf", "pony", "cov", "tf", "tfs", "ph", "fh")})
-            for c, v in zip(t, (i, so, u, sh, ptf, ftf, pony, cov, fid(tf), tfs, ph, fh)):
+                "i", "sl", "u", "sh", "ptf", "ftf", "pony", "cov", "tf", "tfs", "ph", "fh", "cu", "ca",
+                "pe", "fe")})
+            for c, v in zip(t, (i, so, u, sh, ptf, ftf, pony, cov, fid(tf), tfs, ph, fh, cu, ca, pe, fe)):
                 t[c].append(_num(v, 3))
     for p in sorted(root.glob("activity/*/yearly.parquet")):
         aff = p.parent.name
         srcs.append(_rel(p, run))
         top = p.with_name("top_yearly.parquet")
         tops: dict = {}
+        opt = _optional(con, p)
         if top.is_file():
-            for ident, rule, sub, y, firm in con.execute(f"""
-                SELECT identity, subsystem_rule, subsystem, year(period_start), firm
+            for ident, rule, sub, y, firm, tc in con.execute(f"""
+                SELECT identity, subsystem_rule, subsystem, year(period_start), firm, {_optional(con, top)('commits')}
                 FROM read_parquet({_lit(top)}) WHERE layer = 'firm' AND rank = 1""").fetchall():
-                tops[(ident, rule, sub, y)] = firm
+                tops[(ident, rule, sub, y)] = (firm, tc)
         rows = con.execute(f"""
             SELECT identity, subsystem_rule, subsystem, year(period_start) AS y,
                    max(commits) FILTER (layer = 'person'), max(active_holders) FILTER (layer = 'person'),
-                   max(active_holders) FILTER (layer = 'firm'), max(top1_share) FILTER (layer = 'firm')
+                   max(active_holders) FILTER (layer = 'firm'), max(top1_share) FILTER (layer = 'firm'),
+                   max({opt('commits_kept')}) FILTER (layer = 'firm')
             FROM read_parquet({_lit(p)}) GROUP BY ALL ORDER BY 2, 3, 4""").fetchall()
-        for ident, rule, sub, y, c, pa, fa, f1 in rows:
+        for ident, rule, sub, y, c, pa, fa, f1, kc in rows:
             if rule not in index:
                 continue
             i = _idx(index[rule], sub)
             if i is None:
                 continue
             t = out["activity"].setdefault(_key(ident, aff, rule), {c: [] for c in (
-                "i", "y", "c", "pa", "fa", "f1", "ft")})
-            for col, v in zip(t, (i, y, c, pa, fa, f1, fid(tops.get((ident, rule, sub, y))))):
+                "i", "y", "c", "pa", "fa", "f1", "ft", "tc", "kc")})
+            firm, tc = tops.get((ident, rule, sub, y), (None, None))
+            for col, v in zip(t, (i, y, c, pa, fa, f1, fid(firm), tc, kc)):
                 t[col].append(_num(v, 3))
     trailer_ix: dict[str, int] = {}
     for p in sorted(root.glob("trailers/*/trailer_concentration.parquet")):
         aff = p.parent.name
         srcs.append(_rel(p, run))
+        opt = _optional(con, p)
         rows = con.execute(f"""
             SELECT identity, rule, subsystem, trailer,
                    max(trailers) FILTER (layer = 'person'),
                    max(holders) FILTER (layer = 'person'), max(holders) FILTER (layer = 'firm'),
                    max(elephant_factor) FILTER (layer = 'person'), max(elephant_factor) FILTER (layer = 'firm'),
-                   max(top_holder) FILTER (layer = 'firm'), max(top_share) FILTER (layer = 'firm')
+                   max(top_holder) FILTER (layer = 'firm'), max(top_share) FILTER (layer = 'firm'),
+                   max({opt('effective_holders')}) FILTER (layer = 'person'),
+                   max({opt('effective_holders')}) FILTER (layer = 'firm')
             FROM read_parquet({_lit(p)}) GROUP BY ALL ORDER BY 2, 3, 4""").fetchall()
-        for ident, rule, sub, tr, n, ph, fh, pef, fef, ftid, ftop in rows:
+        for ident, rule, sub, tr, n, ph, fh, pef, fef, ftid, ftop, pe, fe in rows:
             if rule not in index:
                 continue
             i = _idx(index[rule], sub)
             if i is None:
                 continue
             t = out["trailers"].setdefault(_key(ident, aff, rule), {c: [] for c in (
-                "i", "tr", "n", "ph", "fh", "pef", "fef", "ft", "ftop")})
+                "i", "tr", "n", "ph", "fh", "pef", "fef", "ft", "ftop", "pe", "fe")})
             for col, v in zip(t, (i, trailer_ix.setdefault(tr, len(trailer_ix)), n, ph, fh, pef, fef,
-                                  fid(ftid), ftop)):
+                                  fid(ftid), ftop, pe, fe)):
                 t[col].append(_num(v, 3))
         sr = p.with_name("trailer_self_review.parquet")
         if sr.is_file():
@@ -883,11 +952,63 @@ def _holds_id(v, ids: set[str]) -> bool:
     return False
 
 
+FLOW_RANKED = ("top_share", "hhi", "effective_holders")
+FLOW_GROUP = ("identity", "subsystem_rule", "affiliation", "hop", "layer")
+FLOW_KERNEL = "(all)"
+
+
+def flow_exact(row: dict) -> dict:
+    """The exact top share, HHI and effective holders of one ``authority`` row, from the integer
+    ``holder_patches`` and the integer patches of ``owner_shares`` (None: no exact value).
+
+    ``owner_shares`` lists the 50 owners with the most patches, the non-firms included. The firm
+    layer leaves out ``NON_FIRMS``, as the stored measures do. The top share is exact when the list
+    holds a kept owner: an owner after the list has no more patches than any owner of the list.
+    HHI and effective holders are exact only when the patches of the kept owners of the list sum
+    to ``holder_patches``: then the list holds every kept owner. Else (the list stops at 50 owners)
+    they have no exact value."""
+    out = {c: None for c in FLOW_RANKED}
+    total = row.get("holder_patches")
+    try:
+        owners = json.loads(row.get("owner_shares") or "[]")
+    except (TypeError, ValueError):
+        return out
+    if not isinstance(total, int) or isinstance(total, bool) or total <= 0 or not isinstance(owners, list):
+        return out
+    drop = NON_FIRMS if row.get("layer") == "firm" else frozenset()
+    kept = [x.get("patches") for x in owners if isinstance(x, dict) and x.get("holder") not in drop]
+    kept = [v for v in kept if isinstance(v, int) and not isinstance(v, bool) and v > 0]
+    if kept:
+        out["top_share"] = Fraction(max(kept), total)
+    if sum(kept) == total:
+        out["hhi"] = Fraction(sum(v * v for v in kept), total * total)
+        out["effective_holders"] = 1 / out["hhi"]
+    return out
+
+
+def flow_ranks(rows: list[dict]) -> None:
+    """Adds ``rk_<column>`` for each column of ``FLOW_RANKED`` to the ``authority`` rows: the rank
+    (``kota.metrics.position``, rank 1 = highest) among the rows of the same ``FLOW_GROUP`` keys,
+    the kernel row left out. A row with no exact value has no rank and is not in the population."""
+    groups: dict = {}
+    for j, r in enumerate(rows):
+        if r.get("subsystem") != FLOW_KERNEL:
+            groups.setdefault(tuple(r.get(c) for c in FLOW_GROUP), []).append(j)
+    exact = [flow_exact(r) for r in rows]
+    for r in rows:
+        for c in FLOW_RANKED:
+            r["rk_" + c] = None
+    for js in groups.values():
+        for c in FLOW_RANKED:
+            for j, k in zip(js, ranks([exact[j][c] for j in js])):
+                rows[j]["rk_" + c] = k
+
+
 def patchflow(con, run: Path, ids: set[str]) -> dict | None:
     """The tables, the SVG diagram and the graph size of ``patchflow/``, when it exists.
 
     Columns with a person id in any value (puller, owner, owner_shares, ...) are left out, as are
-    commit hashes;
+    commit hashes; ``authority`` gets the exact ranks of ``flow_ranks`` first, from ``owner_shares``;
     ``tree_shares`` (JSON text) becomes the 5 largest ``[tree, patches, share]``."""
     root = run / "patchflow"
     if not root.is_dir():
@@ -902,6 +1023,9 @@ def patchflow(con, run: Path, ids: set[str]) -> dict | None:
                 if c not in ("release", *PATCHFLOW_DROP) and not any(u in c.lower() for u in ("email", "person_id", "name_raw"))]
         rows = _rows(con, f"SELECT {', '.join(chr(34) + c + chr(34) for c in cols)} "
                           f"FROM read_parquet({_lit(p)}) LIMIT {PATCHFLOW_ROWS}")
+        if name == "authority" and "owner_shares" in cols:
+            flow_ranks(rows)
+            cols += ["rk_" + c for c in FLOW_RANKED]
         bad = {c for r in rows for c, v in r.items() if _holds_id(v, ids)}
         out["dropped"][name] = sorted(bad)
         cols = [c for c in cols if c not in bad]
@@ -1151,7 +1275,12 @@ def make_bundle(tags: list[str], roots: list[Path], *, memory_limit: str = "1.5G
               "builder": {"kota_version": __version__, "kota_commit": kota_commit()},
               "releases": releases,
               "text": {"limitations": content.limitations(limitations),
-                       "adapters": content.ADAPTERS}}
+                       "adapters": content.ADAPTERS, "meanings": content.MEANINGS,
+                       "position": content.POSITION, "equal_holders": content.EQUAL_HOLDERS,
+                       "holder_rule": content.HOLDER_RULE, "meaning_names": content.MEANING_NAMES,
+                       "kernel_position": content.KERNEL_POSITION,
+                       "selection_position": content.SELECTION_POSITION,
+                       "decimal_only": content.DECIMAL_ONLY, "folder_position": content.FOLDER_POSITION}}
     return bundle, history, ids, sweeps, flows, alltimes
 
 
