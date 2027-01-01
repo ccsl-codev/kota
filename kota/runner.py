@@ -20,9 +20,11 @@ units, also the extra rules and unit filters of ``kota.stages.extra_rule`` and
 ``kota.stages.unit_filter``, maps a path that does not exist at the tag to the subsystems of its
 nearest folder (``Runner.history_subsystems``, ``history_measures.HistoryPathAdapter``).
 
-The identity ``pilone-alias-2026`` is measured only on ``git-blame-lines-plain`` units, whose
-blame identities it is built from, and only with the ``pilone-meirelles-2026`` rule; other
-pairings are skipped and logged as ``SKIP ...``.
+The identities ``pilone-alias-2026`` and ``pilone-alias-2026-exact`` are measured only on
+``git-blame-lines-plain`` units, whose blame identities they are built from, and only with the
+``pilone-meirelles-2026`` rule; other pairings are skipped and logged as ``SKIP ...``. The
+measure of ``pilone-alias-2026-exact`` also writes ``alias-differences.parquet``: the compared
+pairs where a float limit test of ``pilone-alias-2026`` gives another result.
 """
 
 from __future__ import annotations
@@ -53,9 +55,11 @@ KOTA_REPO = Path(__file__).resolve().parents[1]
 TOKENS = "cregit-tokens"
 BLAME_PREFIX = "git-blame-lines-"
 PILONE_IDENTITY = "pilone-alias-2026"
+PILONE_EXACT = "pilone-alias-2026-exact"
+PILONE_IDENTITIES = (PILONE_IDENTITY, PILONE_EXACT)
 PILONE_ATTRIBUTION = "git-blame-lines-plain"
 PILONE_RULE = "pilone-meirelles-2026"
-IDENTITIES = ("cregit-unify", PILONE_IDENTITY)
+IDENTITIES = ("cregit-unify", *PILONE_IDENTITIES)
 AFFILIATIONS = ("orgdb-4.9", "orgdb-4.9-parent")
 KEY_CHECK = "kota-runner/key-check"
 
@@ -83,6 +87,10 @@ COST_COLUMNS = {"release": "VARCHAR", "step": "VARCHAR", "settings": "VARCHAR", 
 RUN_COLUMNS = {"tag": "VARCHAR", "hash": "VARCHAR", "kota_version": "VARCHAR",
                "kota_commit": "VARCHAR", "adapters": "VARCHAR", "inputs": "VARCHAR",
                "config": "VARCHAR", "published": "TIMESTAMP"}
+
+
+ALIAS_DIFF_COLUMNS = {"person": "VARCHAR", "canonical": "VARCHAR", "tests": "VARCHAR",
+                      "merge_float": "BOOLEAN", "merge_exact": "BOOLEAN"}
 
 
 class RunnerError(RuntimeError):
@@ -382,7 +390,7 @@ class Runner:
                         Step(f"units.{attr}", "units", attribution=attr, preset=preset)]
         for attr in cfg["attributions"]:
             for ident in cfg["identities"]:
-                if ident == PILONE_IDENTITY and not self._pilone_pairs(attr):
+                if ident in PILONE_IDENTITIES and not self._pilone_pairs(attr, ident):
                     continue
                 for aff in cfg["affiliations"]:
                     out.append(Step(f"measure.{attr}.{ident}.{aff}", "measure", attribution=attr,
@@ -390,11 +398,11 @@ class Runner:
         out.append(Step("publish", "publish"))
         return out
 
-    def _pilone_pairs(self, attr: str) -> bool:
+    def _pilone_pairs(self, attr: str, ident: str) -> bool:
         if attr != PILONE_ATTRIBUTION:
-            reason = f"measure.{attr}.{PILONE_IDENTITY}: it needs {PILONE_ATTRIBUTION} units"
+            reason = f"measure.{attr}.{ident}: it needs {PILONE_ATTRIBUTION} units"
         elif PILONE_RULE not in self.config["subsystem_rules"]:
-            reason = f"measure.{attr}.{PILONE_IDENTITY}: it needs the {PILONE_RULE} subsystem rule"
+            reason = f"measure.{attr}.{ident}: it needs the {PILONE_RULE} subsystem rule"
         else:
             return True
         logged = self._cache.setdefault("skips", set())
@@ -404,7 +412,7 @@ class Runner:
         return False
 
     def _rules(self, identity: str | None) -> list[str]:
-        if identity == PILONE_IDENTITY:
+        if identity in PILONE_IDENTITIES:
             return [PILONE_RULE]
         return list(self.config["subsystem_rules"])
 
@@ -736,8 +744,8 @@ class Runner:
         return pairs
 
     def _identity(self, name: str):
-        if name == PILONE_IDENTITY:
-            return self._pilone_identity()
+        if name in PILONE_IDENTITIES:
+            return self._pilone_identity(name)
         if name not in self._cache:
             from kota.adapters.identity import CregitUnify
             from kota.sources import ctp_dataset
@@ -748,9 +756,9 @@ class Runner:
             self._cache[name] = CregitUnify(pairs, secret=self.secret)
         return self._cache[name]
 
-    def _pilone_identity(self):
-        if PILONE_IDENTITY not in self._cache:
-            from kota.adapters.identity import PiloneAlias2026
+    def _pilone_identity(self, name: str):
+        if name not in self._cache:
+            from kota.adapters.identity import PiloneAlias2026, PiloneAlias2026Exact
 
             def rows():
                 with duckdb.connect() as con:
@@ -760,8 +768,9 @@ class Runner:
                     while batch := cur.fetchmany(100_000):
                         yield from batch
 
-            self._cache[PILONE_IDENTITY] = PiloneAlias2026(rows(), secret=self.secret)
-        return self._cache[PILONE_IDENTITY]
+            make = PiloneAlias2026Exact if name == PILONE_EXACT else PiloneAlias2026
+            self._cache[name] = make(rows(), secret=self.secret)
+        return self._cache[name]
 
     def _affiliation(self, name: str):
         if name not in self._cache:
@@ -788,6 +797,9 @@ class Runner:
                             affiliation=self._affiliation(step.affiliation), out_dir=out,
                             memory_limit=self.config["memory_limit"], tie_break=self.config["tie_break"])
         outputs = list(paths.values()) + ([out / "files.parquet"] if (out / "files.parquet").is_file() else [])
+        if step.identity == PILONE_EXACT:
+            outputs.append(_write_rows(out / "alias-differences.parquet", ALIAS_DIFF_COLUMNS,
+                                       self._identity(PILONE_EXACT).differences))
         self._write_marker(step.name, inputs, outputs)
         return State("done")
 

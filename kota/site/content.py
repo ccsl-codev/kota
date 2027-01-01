@@ -31,6 +31,8 @@ ADAPTERS = {
                        "tree do not apply",
     "cregit-unify": "persons merged by name and e-mail (cregit-unify)",
     "pilone-alias-2026": "persons merged by the alias list of Pilone and Meirelles (pilone-alias-2026)",
+    "pilone-alias-2026-exact": "persons merged as in pilone-alias-2026, with exact limit tests "
+                               "(pilone-alias-2026-exact)",
     "dataset-person": "persons as the cregit dataset gives them (dataset-person)",
     "orgdb-4.9": "firms from the organization database v4.9 (orgdb-4.9)",
     "orgdb-4.9-parent": "same with subsidiaries rolled up to the top parent (orgdb-4.9-parent)",

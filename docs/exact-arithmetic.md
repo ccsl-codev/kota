@@ -48,15 +48,15 @@ until the bounds of the value have the same sign.
 | `kota/stages/tree.py:68`, `_layer_sql` (tree Pony Factor) | `2 * coalesce(before, 0) < total` on BIGINT sums | Integer test, as in the Elephant Factor. |
 | `kota/stages/tree.py:38`, `pf_class` and `_class_sql` | Class of an integer Pony Factor | Integer comparisons. |
 | `kota/adapters/subsystem.py` (adaptive rules) | Units against `min_units`, `max_units`, `hard_max_units` | Integer comparisons. |
-| `kota/adapters/identity.py:319` | `20 * min(...) < 7 * (...)` prefilter | Integer comparison. |
+| `kota/adapters/identity.py`, `PiloneAlias2026._resolve_key` | `20 * min(...) < 7 * (...)` prefilter | Integer comparison. |
 | `kota/site/app.js:168`, `:247` | `reversed` is `p_tf < f_tf` | Integer comparison. |
 
 ## Comparisons that stay floats (kept, with reason)
 
 | Place | What it is | Reason |
 | --- | --- | --- |
-| `kota/adapters/identity.py:322`, `PiloneAlias2026` | Levenshtein ratio `>= 0.9`, `>= 0.7`, Jaro-Winkler `> 0.9` | Not a measure. The alias rule replicates the float results of the python-Levenshtein library that the reference code uses. An exact test can merge other aliases than the reference. |
-| `kota/adapters/identity.py:239`, `jaro_winkler` | `sim > 0.7` inside Jaro-Winkler | Same reason: part of the replicated library function. |
+| `kota/adapters/identity.py`, `PiloneAlias2026._merges` | Levenshtein ratio `>= 0.9`, `>= 0.7`, Jaro-Winkler `> 0.9` | Not a measure. The alias rule replicates the float results of the python-Levenshtein library that the reference code uses. An exact test can merge other aliases than the reference. The identity `pilone-alias-2026-exact` (`PiloneAlias2026Exact`) makes the same tests with Fractions and lists the compared pairs where a float test gives another result. |
+| `kota/adapters/identity.py`, `jaro_winkler` | `sim > 0.7` inside Jaro-Winkler | Same reason: part of the replicated library function. A Jaro of exactly 7/10 can be the float `0.7000000000000001`, so the float function adds the prefix. `jaro_winkler_exact` compares the Fraction with 7/10. |
 | `kota/site/build.py:227` | `abs(coalesce(tau, 0.05) - 0.05) < 1e-9` | Not a measure limit. It selects the stored rows of the default τ. The stored τ is `float(0.05)`, so the test finds exactly those rows. |
 | `kota/site/flowview.py:147`, `_author_firms` | `round(share * patches)` | Fallback for old tables that hold only a DOUBLE share. `round` gives back the integer count, as the float error is far below 0.5 for any patch count below 2^50. Newer tables hold the integer counts, and the code reads them first. |
 | `kota/site/app.js:1131`, `lorenzChart` | `x < 1 - z` | Chart zoom cut of display points. Not a measure. |

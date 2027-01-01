@@ -565,9 +565,40 @@ def test_pilone_alias_without_their_rule_is_skipped(env, caplog):
            "subsystem rule" in caplog.messages
 
 
+def test_both_pilone_identities_run_and_the_exact_one_lists_its_differences(env, caplog):
+    import logging
+
+    cfg = pilone_config(env, identities=["pilone-alias-2026", "pilone-alias-2026-exact"])
+    with caplog.at_level(logging.WARNING, logger="kota.runner"):
+        names = [s.name for s in env["make"](cfg=cfg).steps()]
+        assert "measure.git-blame-lines-plain.pilone-alias-2026-exact.orgdb-4.9" in names
+        assert "measure.git-blame-lines-c100.pilone-alias-2026-exact.orgdb-4.9" not in names
+        assert any(m.startswith("SKIP measure.git-blame-lines-c100.pilone-alias-2026-exact: it needs "
+                                "git-blame-lines-plain units") for m in caplog.messages)
+        while (res := env["make"](cfg=cfg).run()).status == "started":
+            pass
+    assert res.status == "complete"
+    base = run_dir(env) / "measure" / "git-blame-lines-plain"
+    metrics = {}
+    for ident in ("pilone-alias-2026", "pilone-alias-2026-exact"):
+        rows = read(base / ident / "orgdb-4.9" / "metrics.parquet")
+        assert rows and {r["identity"] for r in rows} == {ident}
+        assert {r["subsystem_rule"] for r in rows} == {"pilone-meirelles-2026"}
+        metrics[ident] = sorted(str(sorted((k, v) for k, v in r.items() if k != "identity")) for r in rows)
+    assert metrics["pilone-alias-2026"] == metrics["pilone-alias-2026-exact"]
+    diff = base / "pilone-alias-2026-exact" / "orgdb-4.9" / "alias-differences.parquet"
+    assert diff.is_file() and read(diff) == []
+    assert not (base / "pilone-alias-2026" / "orgdb-4.9" / "alias-differences.parquet").exists()
+    marker = json.loads((run_dir(env) / "steps" / "measure.git-blame-lines-plain.pilone-alias-2026-exact.orgdb-4.9.json")
+                        .read_text())
+    assert "alias-differences.parquet" in json.dumps(marker)
+
+
 def test_pilone_alias_is_a_known_identity_but_not_a_default(tmp_path):
     (tmp_path / "c.json").write_text(json.dumps({"identities": ["pilone-alias-2026"]}))
     assert runner.load_config(tmp_path / "c.json")["identities"] == ["pilone-alias-2026"]
+    (tmp_path / "e.json").write_text(json.dumps({"identities": ["pilone-alias-2026-exact"]}))
+    assert runner.load_config(tmp_path / "e.json")["identities"] == ["pilone-alias-2026-exact"]
     assert runner.load_config()["identities"] == ["cregit-unify"]
 
 

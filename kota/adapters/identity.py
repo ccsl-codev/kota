@@ -10,6 +10,7 @@ import re
 import secrets
 import unicodedata
 from collections import Counter
+from fractions import Fraction
 from pathlib import Path
 from typing import Iterable
 
@@ -197,12 +198,7 @@ def pilone_key(name: str, email: str) -> str:
     return (" ".join(fields) + " " + (mail[0] if mail else "")).translate(_ASCII_LOWER)
 
 
-def indel_ratio(a: str, b: str) -> float:
-    """``Levenshtein.ratio``: 1 - InDel distance / (len a + len b), from a bit-parallel LCS."""
-    if not a and not b:
-        return 1.0
-    if not a or not b:
-        return 0.0
+def _lcs(a: str, b: str) -> int:
     masks: dict[str, int] = {}
     for i, ch in enumerate(a):
         masks[ch] = masks.get(ch, 0) | (1 << i)
@@ -211,16 +207,31 @@ def indel_ratio(a: str, b: str) -> float:
     for ch in b:
         u = v & masks.get(ch, 0)
         v = ((v + u) | (v - u)) & full
-    total = len(a) + len(b)
-    return 1 - (total - 2 * (len(a) - v.bit_count())) / total
+    return len(a) - v.bit_count()
 
 
-def jaro_winkler(a: str, b: str, prefix_weight: float = 0.1) -> float:
-    """``Levenshtein.jaro_winkler``: Jaro, plus the common prefix (at most 4) when Jaro > 0.7."""
+def _ratio_parts(a: str, b: str) -> tuple[int, int]:
+    """The Levenshtein ratio as numerator and denominator: (2 LCS, len a + len b)."""
     if not a and not b:
-        return 1.0
+        return 1, 1
     if not a or not b:
-        return 0.0
+        return 0, len(a) + len(b)
+    return 2 * _lcs(a, b), len(a) + len(b)
+
+
+def indel_ratio(a: str, b: str) -> float:
+    """``Levenshtein.ratio``: 1 - InDel distance / (len a + len b), from a bit-parallel LCS."""
+    n, total = _ratio_parts(a, b)
+    return 1 - (total - n) / total
+
+
+def indel_ratio_exact(a: str, b: str) -> Fraction:
+    """The value of ``indel_ratio`` as a Fraction: 2 LCS / (len a + len b)."""
+    return Fraction(*_ratio_parts(a, b))
+
+
+def _jaro_parts(a: str, b: str) -> tuple[int, int, int, int]:
+    """The matches, the half-transpositions and the two lengths of the Jaro similarity."""
     window = max(0, max(len(a), len(b)) // 2 - 1)
     used = [False] * len(b)
     hits_a = []
@@ -230,20 +241,72 @@ def jaro_winkler(a: str, b: str, prefix_weight: float = 0.1) -> float:
                 used[j] = True
                 hits_a.append(ch)
                 break
-    m = len(hits_a)
+    hits_b = [b[j] for j in range(len(b)) if used[j]]
+    return len(hits_a), sum(x != y for x, y in zip(hits_a, hits_b)) // 2, len(a), len(b)
+
+
+def _prefix(a: str, b: str) -> int:
+    prefix = 0
+    for x, y in zip(a[:4], b[:4]):
+        if x != y:
+            break
+        prefix += 1
+    return prefix
+
+
+def _jaro_float(m: int, half: int, la: int, lb: int) -> float:
+    if not la and not lb:
+        return 1.0
     if not m:
         return 0.0
-    hits_b = [b[j] for j in range(len(b)) if used[j]]
-    half = sum(x != y for x, y in zip(hits_a, hits_b)) // 2
-    sim = (m / len(a) + m / len(b) + (m - half) / m) / 3
+    return (m / la + m / lb + (m - half) / m) / 3
+
+
+def _jaro_fraction(m: int, half: int, la: int, lb: int) -> Fraction:
+    if not la and not lb:
+        return Fraction(1)
+    if not m:
+        return Fraction(0)
+    return (Fraction(m, la) + Fraction(m, lb) + Fraction(m - half, m)) / 3
+
+
+def jaro(a: str, b: str) -> float:
+    """The Jaro similarity with floats, as ``Levenshtein.jaro_winkler`` computes it."""
+    return _jaro_float(*_jaro_parts(a, b))
+
+
+def jaro_exact(a: str, b: str) -> Fraction:
+    """The Jaro similarity as a Fraction."""
+    return _jaro_fraction(*_jaro_parts(a, b))
+
+
+JW_GATE = Fraction(7, 10)
+JW_PREFIX_WEIGHT = Fraction(1, 10)
+
+
+def _winkler_float(sim: float, prefix: int, prefix_weight: float = 0.1) -> float:
     if sim > 0.7:
-        prefix = 0
-        for x, y in zip(a[:4], b[:4]):
-            if x != y:
-                break
-            prefix += 1
         sim += prefix * prefix_weight * (1 - sim)
     return sim
+
+
+def _winkler_fraction(sim: Fraction, prefix: int, prefix_weight: Fraction = JW_PREFIX_WEIGHT) -> Fraction:
+    if sim > JW_GATE:
+        sim += prefix * prefix_weight * (1 - sim)
+    return sim
+
+
+def jaro_winkler(a: str, b: str, prefix_weight: float = 0.1) -> float:
+    """``Levenshtein.jaro_winkler``: Jaro, plus the common prefix (at most 4) when Jaro > 0.7."""
+    return _winkler_float(jaro(a, b), _prefix(a, b), prefix_weight)
+
+
+def jaro_winkler_exact(a: str, b: str, prefix_weight: Fraction = JW_PREFIX_WEIGHT) -> Fraction:
+    """``jaro_winkler`` with Fractions: the prefix is added when Jaro > 7/10, compared exactly.
+
+    With floats, a Jaro of exactly 7/10 can round to 0.7000000000000001, so ``jaro_winkler``
+    adds the prefix and this function does not."""
+    return _winkler_fraction(jaro_exact(a, b), _prefix(a, b), prefix_weight)
 
 
 class PiloneAlias2026:
@@ -318,8 +381,7 @@ class PiloneAlias2026:
             other = self._names[k]
             if 20 * min(len(name), len(other)) < 7 * (len(name) + len(other)):
                 continue
-            ratio = indel_ratio(name, other)
-            if ratio >= 0.9 or (ratio >= 0.7 and jaro_winkler(email, self._emails[k]) > 0.9):
+            if self._merges(key, k, name, email):
                 best = k
                 break
         if best == n:
@@ -333,6 +395,10 @@ class PiloneAlias2026:
         self._canon[key] = best
         return best
 
+    def _merges(self, key: str, k: int, name: str, email: str) -> bool:
+        ratio = indel_ratio(name, self._names[k])
+        return ratio >= 0.9 or (ratio >= 0.7 and jaro_winkler(email, self._emails[k]) > 0.9)
+
     def canonicals(self) -> int:
         return len(self._keys)
 
@@ -340,6 +406,54 @@ class PiloneAlias2026:
         key = pilone_key(author_name, author_email)
         k = self._canon.get(key)
         return pseudonym(key, self._secret) if k is None else self._ids[k]
+
+
+ALIAS_TESTS = ("name_ratio_ge_9_10", "name_ratio_ge_7_10", "email_jaro_gt_7_10", "email_jw_gt_9_10", "merge")
+
+
+def _alias_tests(name: str, other: str, email: str, other_email: str) -> tuple[tuple[bool, ...], tuple[bool, ...]]:
+    """The limit tests of the fuzzy match, in the order of ``ALIAS_TESTS``: first with floats, as
+    ``PiloneAlias2026`` makes them, then exact (integers and Fractions, no float compared with
+    a limit). The LCS and the Jaro counts are computed once for both."""
+    n, total = _ratio_parts(name, other)
+    ratio = 1 - (total - n) / total
+    fl = [ratio >= 0.9, ratio >= 0.7, False, False]
+    ex = [10 * n >= 9 * total, 10 * n >= 7 * total, False, False]
+    if (fl[1] and not fl[0]) or (ex[1] and not ex[0]):
+        parts, prefix = _jaro_parts(email, other_email), _prefix(email, other_email)
+        if fl[1] and not fl[0]:
+            sim = _jaro_float(*parts)
+            fl[2:] = sim > 0.7, _winkler_float(sim, prefix) > 0.9
+        if ex[1] and not ex[0]:
+            sim = _jaro_fraction(*parts)
+            ex[2:] = sim > JW_GATE, _winkler_fraction(sim, prefix) > Fraction(9, 10)
+    return (*fl, fl[0] or (fl[1] and fl[3])), (*ex, ex[0] or (ex[1] and ex[3]))
+
+
+class PiloneAlias2026Exact(PiloneAlias2026):
+    """``PiloneAlias2026`` with exact limit tests: the Levenshtein ratio and the Jaro-Winkler
+    value are Fractions, and each compare with 7/10 or 9/10 is exact.
+
+    Each compared pair where a float test of ``PiloneAlias2026`` gives another result is kept
+    in ``differences``, with the two keys as pseudonyms. The merge itself follows the exact
+    tests, so the canonical keys after a differing merge can differ from the float identity."""
+
+    name = "pilone-alias-2026-exact"
+
+    def __init__(self, rows: Iterable[tuple[str, str, str, int]], secret: bytes | None = None) -> None:
+        self._pairs: list[tuple[str, str, tuple[bool, ...], tuple[bool, ...]]] = []
+        super().__init__(rows, secret)
+        self.differences = [
+            {"person": pseudonym(key, self._secret), "canonical": pseudonym(other, self._secret),
+             "tests": ",".join(t for t, f, e in zip(ALIAS_TESTS, fl, ex) if f != e),
+             "merge_float": fl[-1], "merge_exact": ex[-1]}
+            for key, other, fl, ex in self._pairs]
+
+    def _merges(self, key: str, k: int, name: str, email: str) -> bool:
+        fl, ex = _alias_tests(name, self._names[k], email, self._emails[k])
+        if fl != ex:
+            self._pairs.append((key, self._keys[k], fl, ex))
+        return ex[-1]
 
 
 def _bytes(text: str) -> bytes:
