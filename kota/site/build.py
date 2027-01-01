@@ -248,12 +248,17 @@ def person_ids(con) -> set[str]:
         "SELECT DISTINCT holder FROM h WHERE layer = 'person'").fetchall() if r[0]}
 
 
+def _whole(cols) -> str:
+    """SQL: true for a row of the whole history (no date window)."""
+    return f"coalesce(date_window, {_lit(ALL_UNITS)}) = {_lit(ALL_UNITS)}" if "date_window" in cols else "TRUE"
+
+
 def _all_units(con, src: str) -> str:
-    """``src`` (a ``read_parquet`` call) without the rows of a unit filter."""
+    """``src`` (a ``read_parquet`` call) without the rows of a unit filter or a date window."""
     cols = {r[0] for r in con.execute(f"DESCRIBE SELECT * FROM {src}").fetchall()}
     if "unit_filter" not in cols:
-        return f"(SELECT * FROM {src})"
-    return f"(SELECT * FROM {src} WHERE coalesce(unit_filter, {_lit(ALL_UNITS)}) = {_lit(ALL_UNITS)})"
+        return f"(SELECT * FROM {src} WHERE {_whole(cols)})"
+    return f"(SELECT * FROM {src} WHERE coalesce(unit_filter, {_lit(ALL_UNITS)}) = {_lit(ALL_UNITS)} AND {_whole(cols)})"
 
 
 def _has(con, view: str) -> bool:
@@ -437,15 +442,17 @@ def unit_filter_tables(con, names: dict[str, list[str]], ids: dict[str, int], su
     ``mdef`` and ``h`` are the ``all`` rows again afterwards."""
     if "unit_filter" not in _columns(con, "m_src"):
         return []
+    whole = _whole(_columns(con, "m_src"))
     filters = [r[0] for r in con.execute(
-        f"SELECT DISTINCT unit_filter FROM m_src WHERE unit_filter <> {_lit(ALL_UNITS)} ORDER BY 1").fetchall()]
+        f"SELECT DISTINCT unit_filter FROM m_src WHERE unit_filter <> {_lit(ALL_UNITS)} AND {whole} ORDER BY 1").fetchall()]
     has_h = _has(con, "h_src") and "unit_filter" in _columns(con, "h_src")
     default = _default_filter(_columns(con, "m_src"))
     try:
         for f in filters:
-            con.execute(f"CREATE OR REPLACE VIEW mdef AS SELECT * FROM m_src WHERE unit_filter = {_lit(f)} AND {default}")
+            con.execute(f"CREATE OR REPLACE VIEW mdef AS SELECT * FROM m_src WHERE unit_filter = {_lit(f)} AND {whole} AND {default}")
             if has_h:
-                con.execute(f"CREATE OR REPLACE VIEW h AS SELECT * FROM h_src WHERE unit_filter = {_lit(f)}")
+                con.execute(f"CREATE OR REPLACE VIEW h AS SELECT * FROM h_src WHERE unit_filter = {_lit(f)} "
+                            f"AND {_whole(_columns(con, 'h_src'))}")
             s, k = subsystem_tables(con, names, "#" + f)
             subs.update(s)
             kernel.update(k)
@@ -456,6 +463,48 @@ def unit_filter_tables(con, names: dict[str, list[str]], ids: dict[str, int], su
         if has_h:
             con.execute(f"CREATE OR REPLACE VIEW h AS SELECT * FROM {_all_units(con, 'h_src')}")
     return filters
+
+
+def date_window_tables(con, names: dict[str, list[str]], subs: dict, kernel: dict) -> list[dict]:
+    """Add the subsystem and kernel tables of every date window of ``m_src`` (``kota.stages.date_window``)
+    to ``subs`` and ``kernel``: the keys end in ``@<window>``, after ``#<filter>`` for the rows of a
+    unit filter. Return the windows (name, start, end), sorted by name. The firm units, the person
+    curves and the expert-rule sweep of a window are not in the page (page size). The views
+    ``mdef`` and ``h`` are the rows of the whole history and all files again afterwards."""
+    from kota.datewindow import date_window
+
+    cols = _columns(con, "m_src")
+    if "date_window" not in cols:
+        return []
+    uf = f"coalesce(unit_filter, {_lit(ALL_UNITS)})" if "unit_filter" in cols else _lit(ALL_UNITS)
+    pairs = con.execute(f"SELECT DISTINCT {uf}, date_window FROM m_src WHERE date_window <> {_lit(ALL_UNITS)} "
+                        "ORDER BY 2, 1").fetchall()
+    has_h = _has(con, "h_src") and "date_window" in _columns(con, "h_src")
+    huf = ("coalesce(unit_filter, " + _lit(ALL_UNITS) + ")") if has_h and "unit_filter" in _columns(con, "h_src") \
+        else _lit(ALL_UNITS)
+    default = _default_filter(cols)
+    try:
+        for f, w in pairs:
+            con.execute(f"CREATE OR REPLACE VIEW mdef AS SELECT * FROM m_src WHERE {uf} = {_lit(f)} "
+                        f"AND date_window = {_lit(w)} AND {default}")
+            if has_h:
+                con.execute(f"CREATE OR REPLACE VIEW h AS SELECT * FROM h_src WHERE {huf} = {_lit(f)} "
+                            f"AND date_window = {_lit(w)}")
+            elif _has(con, "h_src"):
+                con.execute("CREATE OR REPLACE VIEW h AS SELECT * FROM h_src WHERE FALSE")
+            s, k = subsystem_tables(con, names, ("" if f == ALL_UNITS else "#" + f) + "@" + w)
+            subs.update(s)
+            kernel.update(k)
+    finally:
+        con.execute(f"CREATE OR REPLACE VIEW mdef AS SELECT * FROM m WHERE {_default_filter(_columns(con, 'm'))}")
+        if _has(con, "h_src"):
+            con.execute(f"CREATE OR REPLACE VIEW h AS SELECT * FROM {_all_units(con, 'h_src')}")
+    out = []
+    for w in sorted({w for _, w in pairs}):
+        dw = date_window(w)
+        out.append({"name": w, "start": dw.start.isoformat() if dw.start else None,
+                    "end": dw.end.isoformat() if dw.end else None})
+    return out
 
 
 def type_mix(con, run: Path, sources: dict, names: dict[str, list[str]]) -> dict | None:
@@ -1160,6 +1209,7 @@ def build_release(tag: str, roots: list[Path], memory_limit: str, floor: int,
         fid_map: dict[str, int] = {}
         firm_list, firms = firm_units(con, names, fid_map, full_only=lite)
         filtered = unit_filter_tables(con, names, fid_map, subs, kernel, firms, firm_rows=not lite)
+        windows = date_window_tables(con, names, subs, kernel)
         firm_list = list(fid_map)
         mix = type_mix(con, run, sources, names)
         pcurves, _ = curves(con, floor, names, lite)
@@ -1204,7 +1254,7 @@ def build_release(tag: str, roots: list[Path], memory_limit: str, floor: int,
                             "sections": secs["source"] if secs else None,
                             "history": hist_src, "patchflow": flow["source"] if flow else None,
                             "alltime": alltime_src or None, "tree_names": sub_labels_src,
-                            "unit_filters": filtered, "type_mix": mix["source"] if mix else None})
+                            "unit_filters": filtered, "date_windows": [w["name"] for w in windows], "type_mix": mix["source"] if mix else None})
     flow_block = None
     if flow is not None:
         flow_block = {"schema": SCHEMA, "tag": tag, "patchflow": flow}
@@ -1228,6 +1278,7 @@ def build_release(tag: str, roots: list[Path], memory_limit: str, floor: int,
                "sweep_lazy": full_sweep is not None,
                "expert_kernel": kernel_sweep, "tree": tree, "community_map": cmap["map"], "orgs": orgs,
                "sections": secs, "patchflow": flow, "alltime": alltime, "unit_filters": filtered,
+               "date_windows": windows,
                "rule_stats": rstats, "rule_example": example, "release_stats": window,
                "type_mix": mix["mix"] if mix else None, "filetypes": mix["types"] if mix else None,
                "history_views": {k: sorted(hist[k]) for k in ("ages", "activity", "trailers", "self_review")}}

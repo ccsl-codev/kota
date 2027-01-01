@@ -45,3 +45,25 @@ def test_merge_names_the_unit_filter(tmp_path):
     with duckdb.connect() as con:
         got = con.execute(f"SELECT subsystem_rule, unit_filter, count(*) FROM '{out}' GROUP BY ALL ORDER BY ALL").fetchall()
     assert got == [("adaptive-dir-50k-2m", "all", 2), ("maintainers-section", "code", 3)]
+
+
+def test_merge_names_the_date_window(tmp_path):
+    _part(tmp_path, "adaptive-dir-50k-2m", "history-commits", "orgdb-4.9", 2)
+    extra_rule.merge(tmp_path, "adaptive-dir-50k-2m", "256MB")
+    out = tmp_path / "tables" / "extra" / "metrics.parquet"
+    with duckdb.connect() as con:
+        assert "date_window" not in [r[0] for r in con.execute(f"DESCRIBE SELECT * FROM '{out}'").fetchall()]
+    for name, uf in (("date-window-2020-01-01..", "all"), ("date-window-2020-01-01..-code", "code")):
+        d = tmp_path / "measure-extra" / name / "history-commits" / "cregit-unify" / "orgdb-4.9"
+        d.mkdir(parents=True)
+        for t in extra_rule.TABLES:
+            with duckdb.connect() as con:
+                con.execute(f"COPY (SELECT 'maintainers-section' AS subsystem_rule, '{uf}' AS unit_filter, "
+                            f"'2020-01-01..' AS date_window, range AS units FROM range(3)) "
+                            f"TO '{d / (t + '.parquet')}' (FORMAT parquet)")
+    extra_rule.merge(tmp_path, "date-window-2020-01-01..", "256MB")
+    with duckdb.connect() as con:
+        got = con.execute(f"SELECT subsystem_rule, unit_filter, date_window, count(*) FROM '{out}' "
+                          "GROUP BY ALL ORDER BY ALL").fetchall()
+    assert got == [("adaptive-dir-50k-2m", "all", "all", 2), ("maintainers-section", "all", "2020-01-01..", 3),
+                   ("maintainers-section", "code", "2020-01-01..", 3)]

@@ -31,6 +31,12 @@ accepts (``kota.filetypes.unit_filter``, e.g. ``code``); every row then has a ``
 column after ``tie_break``. Without it (all files) the column is left out, as in the tables
 published before it existed; readers take a missing column as ``all``.
 
+Date window: ``date_window`` (``kota.datewindow.date_window``) measures only the units whose
+author time is inside the window; every row then has a ``date_window`` column after
+``unit_filter`` (or after ``tie_break``). Without it (the whole history) the column is left out;
+readers take a missing column as ``all``. Only the history attributions take a date window: the
+other attributions count the surviving code at the tag, one snapshot.
+
 Files: one row per file and subsystem rule; ``subsystems`` lists the rule's subsystems of the
 file, sorted, ``[]`` when none (``(all)`` is left out). ``person_top_share`` is of the file's
 units, ``firm_units``/``firm_holders``/``firm_top_share`` count firms only (``NON_FIRMS``
@@ -58,6 +64,7 @@ from pathlib import Path
 import duckdb
 
 from kota.adapters.base import NON_FIRMS, AffiliationAdapter, IdentityAdapter, SubsystemAdapter
+from kota.datewindow import DateWindow
 from kota.metrics.core import EXPERT_THRESHOLD, SHARE_RULE, TIE_BREAKS, log2_ratio, summary, tf_ratio
 from kota.metrics.doa import DOA_RULE
 from kota.sources.token_history import HISTORY_ATTRIBUTIONS
@@ -99,15 +106,17 @@ def _table(con: duckdb.DuckDBPyConnection, name: str, columns: dict[str, tuple[s
                 [vals for _, vals in columns.values()])
 
 
-def _attach_units(units, con: duckdb.DuckDBPyConnection | None) -> tuple[duckdb.DuckDBPyConnection, bool]:
+def _attach_units(units, con: duckdb.DuckDBPyConnection | None,
+                  where: str | None = None) -> tuple[duckdb.DuckDBPyConnection, bool]:
     if isinstance(units, duckdb.DuckDBPyRelation):
         if con is None:
             raise ValueError("a DuckDB relation needs the connection that made it: pass con")
-        units.create_view(_VIEW, replace=True)
+        (units.filter(where) if where else units).create_view(_VIEW, replace=True)
         return con, False
     own = con is None
     con = duckdb.connect() if own else con
-    con.execute(f"CREATE OR REPLACE TEMP VIEW {_VIEW} AS SELECT * FROM read_parquet({_lit(Path(units))})")
+    con.execute(f"CREATE OR REPLACE TEMP VIEW {_VIEW} AS SELECT * FROM read_parquet({_lit(Path(units))})"
+                + (f" WHERE {where}" if where else ""))
     return con, own
 
 
@@ -284,6 +293,7 @@ def measure(
     expert_rules: Sequence[Sequence] = EXPERT_RULES,
     history: str | os.PathLike | None = None,
     unit_filter: tuple[str, Callable[[str], bool]] | None = None,
+    date_window: DateWindow | None = None,
 ) -> dict[str, Path]:
     """Write ``holders``, ``metrics`` and, with ``files``, ``files`` Parquet under ``out_dir``.
 
@@ -291,7 +301,8 @@ def measure(
     author_name, author_email, author_time and count; a relation needs ``con``, the
     connection that made it. ``tie_break`` goes to ``metrics.summary``. ``expert_rules`` are
     (``share``, τ[, fallback]) or (``doa-avelino-2016``, None) settings; DOA needs ``history``. ``unit_filter``
-    is (name, keep): only the paths that ``keep`` accepts are measured. Returns the paths.
+    is (name, keep): only the paths that ``keep`` accepts are measured. ``date_window``: only the
+units inside the window are measured (history attributions only). Returns the paths.
     """
     if tie_break not in TIE_BREAKS:
         raise ValueError(f"tie_break must be one of {TIE_BREAKS}, not {tie_break!r}")
@@ -304,11 +315,16 @@ def measure(
         raise ValueError(f"{DOA_RULE} does not apply to {attribution}: its history has the files of the tag only")
     keys = {"release": release, "attribution": attribution, "identity": identity.name,
             "affiliation": affiliation.name, "tie_break": tie_break}
+    if date_window is not None and attribution not in HISTORY_ATTRIBUTIONS:
+        raise ValueError(f"a date window applies to the history attributions only, not {attribution}: "
+                         "it counts the surviving code at the tag")
     if unit_filter is not None:
         keys["unit_filter"] = unit_filter[0]
+    if date_window is not None:
+        keys["date_window"] = date_window.name
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    con, own = _attach_units(units, con)
+    con, own = _attach_units(units, con, date_window.sql() if date_window is not None else None)
     tmp = out_dir / ".duckdb-tmp"
     try:
         con.execute(f"SET memory_limit={_lit(memory_limit)}")

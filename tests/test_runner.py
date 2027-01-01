@@ -721,6 +721,37 @@ def test_unit_filter_gives_a_deleted_path_of_a_history_value_the_subsystems_of_t
     assert types[GONE_FS[0]] == "code"
 
 
+def test_date_window_counts_the_units_inside_and_keeps_the_subsystems_of_the_main_tables(env, monkeypatch):
+    from kota.datewindow import date_window
+    from kota.stages import date_window as stage
+
+    cfg = _history_run(env, monkeypatch)
+    units = {a: read(run_dir(env) / "units" / f"{a}.parquet") for a in cfg["attributions"]}
+    times = sorted({r["author_time"] for rows in units.values() for r in rows if r["author_time"] is not None})
+    assert len(times) >= 2
+    text = f"{times[0].isoformat(timespec='seconds')}..{times[-1].isoformat(timespec='seconds')}"
+    w = date_window(text)
+    assert stage.main(["v7.3", "--window", text, "--min-available-gb", "0"]) == 0
+    main = _rows_of(run_dir(env) / "tables" / "files.parquet")
+    extra = run_dir(env) / "tables" / "extra"
+    inside = _rows_of(extra / "files.parquet", unit_filter="all", date_window=text)
+    metrics = [r for r in read(extra / "metrics.parquet") if r["date_window"] == text]
+    assert {r["attribution"] for r in metrics} == set(cfg["attributions"])
+    for attr in cfg["attributions"]:
+        want = sum(r["count"] for r in units[attr] if w.contains(r["author_time"]))
+        assert want < sum(r["count"] for r in units[attr])
+        kernel = [r for r in metrics if r["attribution"] == attr and r["subsystem"] == "(all)"
+                  and r["layer"] == "person" and r["affiliation"] == "orgdb-4.9"]
+        assert kernel and all(r["units_all"] == want for r in kernel)
+        for (a, aff, rule, path), r in inside.items():
+            if a == attr:
+                assert r["subsystems"] == main[a, aff, rule, path]["subsystems"]
+    with pytest.raises(SystemExit):
+        stage.main(["v7.3", "--window", "all"])
+    with pytest.raises(SystemExit):
+        stage.main(["v7.3", "--window", text, "--attribution", "cregit-tokens"])
+
+
 def test_the_default_config_runs_all_five_attributions(env):
     write_history(env)
     cfg = json.loads(json.dumps(env["config"]))

@@ -660,3 +660,78 @@ def test_history_attributions_show_with_the_concept_they_measure(tmp_path):
     assert "no date window" not in out.read_text() and "no date window" not in js
     assert "measure it (date window: the whole history up to the tag)." in js
     assert "so those views have no rows for them." in js
+
+
+def _history_run_with_windows(tmp_path, windows):
+    """make_run with every row on history-commits, and in tables/extra the maintainers-section rows
+    again for each (unit filter, date window, units factor) of ``windows``; sound has no unit there."""
+    run = make_run(tmp_path / "runs")
+    t, x = run / "tables", run / "tables" / "extra"
+    x.mkdir(parents=True)
+    with duckdb.connect() as con:
+        for name in ("metrics", "holders", "files"):
+            p = t / f"{name}.parquet"
+            con.execute(f"COPY (SELECT * REPLACE ('history-commits' AS attribution) FROM '{p}') TO '{p}.new' (FORMAT parquet)")
+            Path(f"{p}.new").replace(p)
+        for name in ("metrics", "holders", "files") if windows else ():
+            src = t / f"{name}.parquet"
+            keep = "path <> 'sound/c.c'" if name == "files" else "(subsystem IS NULL OR subsystem <> 'sound')"
+            parts = " UNION ALL ".join(
+                f"SELECT *, '{uf}' AS unit_filter, '{w}' AS date_window FROM '{src}' "
+                f"WHERE subsystem_rule = 'maintainers-section' AND {keep}" for uf, w in windows)
+            con.execute(f"COPY ({parts}) TO '{x / (name + '.parquet')}' (FORMAT parquet)")
+    return run
+
+
+def test_date_window_rows_go_under_their_own_keys(tmp_path):
+    w = "2020-01-01..2022-01-01T12:00:00"
+    _history_run_with_windows(tmp_path / "a", [("all", w), ("all", "..2020-01-01")])
+    _history_run_with_windows(tmp_path / "b", [])
+    out_a, out_b = tmp_path / "a.html", tmp_path / "b.html"
+    site.build(["vt"], out_a, [tmp_path / "a" / "runs"], mirror=None)
+    site.build(["vt"], out_b, [tmp_path / "b" / "runs"], mirror=None)
+    rel, whole = decode(out_a.read_text())["releases"][0], decode(out_b.read_text())["releases"][0]
+    assert rel["date_windows"] == [
+        {"name": "..2020-01-01", "start": None, "end": "2020-01-01T00:00:00"},
+        {"name": w, "start": "2020-01-01T00:00:00", "end": "2022-01-01T12:00:00"}]
+    assert rel["meta"]["sources"]["date_windows"] == ["..2020-01-01", w]
+    assert whole["date_windows"] == []
+    key = "history-commits|cregit-unify|orgdb-4.9|maintainers-section"
+    names = rel["names"]["maintainers-section"]
+    for name in (w, "..2020-01-01"):
+        assert key + "@" + name in rel["subsystems"] and key + "@" + name in rel["kernel"]
+        assert key + "@" + name not in rel["firm_units"]
+        win = dict(zip(names, rel["subsystems"][key + "@" + name]["units"]))
+        assert win["sound"] is None and win["net"] is not None
+    assert {k.split("@")[0] for k in rel["subsystems"] if "@" in k} == {
+        "history-commits|cregit-unify|orgdb-4.9|maintainers-section",
+        "history-commits|cregit-unify|orgdb-4.9-parent|maintainers-section"}
+    for part in ("subsystems", "kernel", "firm_units", "overlap", "type_mix"):
+        a = {k: v for k, v in (rel[part] or {}).items() if "@" not in k}
+        assert a == (whole[part] or {}), part
+    assert dict(zip(names, rel["subsystems"][key]["units"]))["sound"] is not None
+
+
+def test_date_window_with_a_unit_filter(tmp_path):
+    w = "2020-01-01.."
+    _history_run_with_windows(tmp_path, [("code", "all"), ("code", w)])
+    out = tmp_path / "x.html"
+    site.build(["vt"], out, [tmp_path / "runs"], mirror=None)
+    rel = decode(out.read_text())["releases"][0]
+    key = "history-commits|cregit-unify|orgdb-4.9|maintainers-section"
+    assert rel["unit_filters"] == ["code"]
+    assert key + "#code" in rel["subsystems"] and key + "#code@" + w in rel["subsystems"]
+    assert key + "@" + w not in rel["subsystems"]
+    assert [x["name"] for x in rel["date_windows"]] == [w]
+
+
+def test_page_shows_the_date_window_and_lets_the_reader_change_it():
+    js = (Path(site.__file__).parent / "app.js").read_text()
+    assert "dw: 'all'" in js
+    assert "baseKey(rule) + ftPart(rel, rule) + (dwOn(rel, rule) ? '@' + S.dw : '')" in js
+    assert "selectCtl('Date window', 'dw', opts" in js
+    assert "HISTORY_ATTRS.includes(S.attr) ? pick(S.dw, ['all'].concat((R().date_windows || []).map((w) => w.name))) : 'all'" in js
+    assert "Date window: none. ${S.attr} counts the surviving code at the tag (authorship concentration), one snapshot" in js
+    assert "'Date window: the whole history up to the tag (every unit, also the units with no valid author time).'" in js
+    assert "out.push(dwSentence());" in js
+    assert "ftOn(rel) || dwOn(rel) ? null" in js

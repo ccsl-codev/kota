@@ -127,7 +127,20 @@
   // With a unit filter (S.ft, e.g. code), the keys of the filtered rows end in '#<filter>'; where
   // those rows do not exist, the page keeps the rows of all files.
   const ftOn = (rel = R(), rule = S.rule) => S.ft !== 'all' && !!rel.subsystems[baseKey(rule) + '#' + S.ft];
-  const subKey = (rule = S.rule, rel = R()) => baseKey(rule) + (ftOn(rel, rule) ? '#' + S.ft : '');
+  const ftPart = (rel = R(), rule = S.rule) => (ftOn(rel, rule) ? '#' + S.ft : '');
+  // With a date window (S.dw, kota.stages.date_window), the keys end in '@<window>', after the
+  // unit filter. Only the contribution values (history attributions) have a window; where the
+  // rows of the window do not exist, the page keeps the rows of the whole history.
+  const HISTORY_ATTRS = ['history-token-lineages', 'history-commits'];
+  const dwOn = (rel = R(), rule = S.rule) => S.dw !== 'all' && !!rel.subsystems[baseKey(rule) + ftPart(rel, rule) + '@' + S.dw];
+  const subKey = (rule = S.rule, rel = R()) => baseKey(rule) + ftPart(rel, rule) + (dwOn(rel, rule) ? '@' + S.dw : '');
+  const dwOf = (rel = R(), rule = S.rule) => (dwOn(rel, rule) ? S.dw : 'all');
+  const dwEnd = (t) => String(t).replace('T00:00:00', '');
+  const dwLabel = (name, rel = R()) => {
+    const w = (rel.date_windows || []).find((x) => x.name === name);
+    if (!w) return 'the whole history up to the tag';
+    return `${w.start ? 'after ' + dwEnd(w.start) : 'no start'}, ${w.end ? 'up to and including ' + dwEnd(w.end) : 'no end'} (author time)`;
+  };
   const FT_LABEL = { all: 'all files', code: 'code files only' };
   const ftLabel = (f) => FT_LABEL[f] || f;
   const defaultExp = () => `${meta().default_expert.rule} ${meta().default_expert.tau}`;
@@ -255,7 +268,7 @@
   const hasFirmUnits = (rel = R()) => !!rel.firm_units[subKey(S.rule, rel)];
   // Person curves come from the bundle; firm curves from the firm units of the subsystem.
   function curveOf(layer, i, rel = R()) {
-    if (layer === 'person') return ftOn(rel) ? null : ((rel.person_curves[[S.attr, S.ident, S.rule].join('|')] || {})[i === -1 ? 'all' : String(i)]) || null;
+    if (layer === 'person') return ftOn(rel) || dwOn(rel) ? null : ((rel.person_curves[[S.attr, S.ident, S.rule].join('|')] || {})[i === -1 ? 'all' : String(i)]) || null;
     const a = i >= 0 ? firmsOf(i, rel) : [];
     if (!a.length) return null;
     const n = a.length / 2;
@@ -441,7 +454,7 @@
     view: 'overview', rel: '', attr: '', ident: '', aff: '', rule: '', exp: '', sel: '', q: '', min: '0',
     sort: 'units', dir: 'desc', sub: '', xs: 'linear', meas: 'hhi', root: '/', lv: '2', col: 'firm', tiles: '60',
     base: 'firm', zoom: '10', org: '', om: 'commits', layer: 'person', lim: '', open: '', tr: 'Reviewed-by', ft: 'all',
-    tree: '', pfc: '', pfd: 'kota',
+    tree: '', pfc: '', pfd: 'kota', dw: 'all',
   };
   const ALWAYS = ['view', 'rel', 'attr', 'ident', 'aff', 'rule'];
   const pick = (v, allowed, ...pref) => {
@@ -461,6 +474,7 @@
     S.ident = pick(S.ident, uniq(combos.filter((c) => c.attribution === S.attr).map((c) => c.identity)), 'cregit-unify');
     S.aff = pick(S.aff, uniq(combos.filter((c) => c.attribution === S.attr && c.identity === S.ident).map((c) => c.affiliation)), 'orgdb-4.9');
     S.ft = pick(S.ft, ['all'].concat(R().unit_filters || []));
+    S.dw = HISTORY_ATTRS.includes(S.attr) ? pick(S.dw, ['all'].concat((R().date_windows || []).map((w) => w.name))) : 'all';
     S.rule = pick(S.rule, rulesOf(), 'maintainers-section');
     S.exp = pick(S.exp, expOptions(), defaultExp());
     if (!/^([ix]:[0-9.\-]*)?$/.test(S.sel || '')) S.sel = '';
@@ -520,7 +534,8 @@
     const rel = relOf(next.rel) || R();
     const newNames = rel.names[next.rule] || [];
     const keys = [next.attr, next.ident, next.aff, next.rule].join('|');
-    const t = (next.ft !== 'all' && rel.subsystems[keys + '#' + next.ft]) || rel.subsystems[keys];
+    const base = keys + (next.ft !== 'all' && rel.subsystems[keys + '#' + next.ft] ? '#' + next.ft : '');
+    const t = (next.dw !== 'all' && rel.subsystems[base + '@' + next.dw]) || rel.subsystems[base];
     const all = new Set();
     if (t) newNames.forEach((n, i) => { if (isNum(t.units[i])) all.add(i); });
     const inc2 = new Set([...all].filter((i) => keepNames.has(newNames[i])));
@@ -589,6 +604,7 @@
     ];
     if (!o.noRule) out.push(`Subsystems: ${S.rule}: ${ADAPT(S.rule)}.`);
     out.push(ftOn() ? `Files: ${ftLabel(S.ft)} (unit filter ${S.ft}: the files of that type of kota/filetypes.py; no person curves and no expert-rule sweep for these rows).` : 'Files: all files.');
+    out.push(dwSentence());
     if (!o.noSel) out.push(selSentence());
     if (!o.noExpert) {
       out.push(`Experts: ${expLabel(S.exp)}. The truck factor breaks ties by units (more units first), then by holder id (tie rule: ${(m.tie_break || []).join(', ')}).`);
@@ -668,11 +684,33 @@
       selectCtl('Subsystem rule', 'rule', rulesOf().map((r) => [r, ruleLabel(r)])),
       (R().unit_filters || []).length ? selectCtl('File types', 'ft', ['all'].concat(R().unit_filters).map((f) => [f, ftLabel(f)]),
         { title: 'Code files only: the measures of the .c, .rs and assembly files (kota/filetypes.py), where the run has them.' }) : null,
+      dwCtl(),
       expertCtl()));
     if (S.ft !== 'all' && !ftOn()) {
       box.append(el('p', { class: 'small muted' }, `No ${ftLabel(S.ft)} rows for ${S.attr}, ${S.aff} and ${S.rule} in ${R().tag}: the page shows all files.`));
     }
+    if (S.dw !== 'all' && !dwOn()) {
+      box.append(el('p', { class: 'small muted' }, `No rows of the date window ${S.dw} for ${S.attr}, ${S.aff}, ${S.rule} and ${ftLabel(S.ft)} in ${R().tag}: the page shows the whole history.`));
+    }
     box.append(subsetPanel());
+  }
+  function dwSentence() {
+    if (!HISTORY_ATTRS.includes(S.attr)) return `Date window: none. ${S.attr} counts the surviving code at the tag (authorship concentration), one snapshot, so a date window does not apply to it.`;
+    if (!dwOn()) return 'Date window: the whole history up to the tag (every unit, also the units with no valid author time).';
+    return `Date window: ${S.dw}, ${dwLabel(S.dw)}: only the units with an author time after the start and up to and including the end count. A unit with no author time is in no window. The subsystems of the files are those of the whole history. No person curves, no firm curves and no expert-rule sweep for these rows.`;
+  }
+  function dwCtl() {
+    if (!HISTORY_ATTRS.includes(S.attr)) {
+      return el('span', { class: 'small muted ctl-note', id: 'dw-none' }, 'Date window: none for this attribution (surviving code at the tag, one snapshot).');
+    }
+    const names = ['all'].concat((R().date_windows || []).map((w) => w.name));
+    const opts = names.map((n) => [n, n === 'all' ? 'whole history up to the tag' : `${n}: ${dwLabel(n)}`]);
+    if (names.length < 2) {
+      const s = el('select', { disabled: true, 'aria-label': 'Date window', id: 'dw-select' }, el('option', { value: 'all', selected: true }, opts[0][1]));
+      return el('div', { class: 'ctl-group' }, el('label', { class: 'ctl' }, 'Date window', s),
+        el('span', { class: 'small muted ctl-note' }, `${R().tag} has no other date window (kota.stages.date_window makes them).`));
+    }
+    return selectCtl('Date window', 'dw', opts, { title: 'Only the activity with an author time after the start and up to and including the end counts.' });
   }
   function expertCtl() {
     const note = el('span', { class: 'small muted ctl-note' }, 'Only the truck factors (person-TF, firm-TF) and their ratio depend on the expert rule.');
@@ -1968,7 +2006,7 @@
       el('p', { class: 'lede', text: 'How KOTA computes each measure, how the selection works, the adapters of this file and the run metadata.' }),
       el('h2', { text: 'Units, holders and layers' }),
       para(['KOTA takes the source files that are alive at the release tag. An attribution adapter cuts each file into units (tokens or lines) and gives each unit to one commit. An identity adapter maps the author of each commit to a person. An affiliation adapter maps the e-mail address of the author to an organization.',
-        'The attributions cregit-tokens, git-blame-lines-c100 and git-blame-lines-plain count the surviving code at the tag: they measure authorship concentration. The attributions history-token-lineages and history-commits count the activity up to the tag (date window: the whole history up to the tag): they measure contribution concentration. Their files include the deleted files; a deleted file takes the subsystems of its nearest folder that exists at the tag, else the subsystem (deleted path). This rule applies in the main tables, in the extra subsystem rules and in the code unit filter. The same code computes every measure for all attributions. The expert-rule sweep (the τ values and the DOA rule), the age slices and the heat tree do not apply to the two history attributions, so those views have no rows for them.',
+        'The attributions cregit-tokens, git-blame-lines-c100 and git-blame-lines-plain count the surviving code at the tag: they measure authorship concentration. The attributions history-token-lineages and history-commits count the activity up to the tag (date window: the whole history up to the tag): they measure contribution concentration. Their files include the deleted files; a deleted file takes the subsystems of its nearest folder that exists at the tag, else the subsystem (deleted path). This rule applies in the main tables, in the extra subsystem rules and in the code unit filter. The same code computes every measure for all attributions. The expert-rule sweep (the τ values and the DOA rule), the age slices and the heat tree do not apply to the two history attributions, so those views have no rows for them. The Date window control selects another date window for the two history attributions where the run has one (kota.stages.date_window): then only the units with an author time after the start and up to and including the end count, a unit with no author time counts in no window, and the subsystems of the files stay those of the whole history. A date window does not apply to the surviving-code attributions: they count one snapshot at the tag.',
         'The person layer has persons as holders. The firm layer has organizations as holders. Four pseudo ids of the firm layer are not firms: independent, free-provider, pre-git-import and unknown. The firm measures leave them out. Firm coverage = units of firms / all units of the subsystem.',
         'A subsystem rule maps each file to zero, one or more subsystems. A file in two subsystems counts in both. Each rule also has the row (all), the whole kernel.']),
       methodRules(),
@@ -2073,7 +2111,8 @@
   const GLOSSARY = [
     ['Unit', 'The smallest piece of code or activity that KOTA counts. With cregit-tokens a unit is a token of the source code; with git blame it is a line. Each unit belongs to the commit that added it. With history-token-lineages a unit is a token lineage of the whole history, alive or deleted; with history-commits it is one file change of a commit.'],
     ['Authorship concentration', 'The degree to which few holders wrote the surviving code of a part of the kernel, at the tag. The attributions cregit-tokens, git-blame-lines-c100 and git-blame-lines-plain measure it.'],
-    ['Contribution concentration', 'The degree to which few holders did the work on a part of the kernel, counted on activity. Deleted code counts the same as surviving code. The attributions history-token-lineages and history-commits measure it (date window: the whole history up to the tag).'],
+    ['Contribution concentration', 'The degree to which few holders did the work on a part of the kernel, counted on activity. Deleted code counts the same as surviving code. The attributions history-token-lineages and history-commits measure it (date window: the whole history up to the tag). The Date window control selects another window where the run has one.'],
+    ['Date window', 'The dates of the activity that a contribution value counts. A unit counts when its author time is after the start and up to and including the end. The default date window is the whole history up to the tag. A date window does not apply to the surviving-code values (authorship concentration): they count one snapshot at the tag.'],
     ['Holder', 'A person or an organization that holds units. A person holds the units of the commits that the person wrote. An organization holds the units of its persons.'],
     ['Layer', 'The person layer has persons as holders. The firm layer has organizations as holders.'],
     ['Pseudo holder', 'A holder of the firm layer that is not a firm: independent (a developer with no firm), free-provider (an address of a free mail provider), pre-git-import (the first git commit of 2005) and unknown. The firm measures leave them out.'],

@@ -18,7 +18,28 @@ Authorship concentration counts the code that survives at the tag. Contribution 
 counts activity: deleted code counts the same as surviving code. A holder has at least 1 unit.
 
 The two history values count all activity up to the tag (date window: the whole history up to
-the tag).
+the tag). This is the default.
+
+## Date windows
+
+`python -m kota.stages.date_window <tag> --window <start>..<end> [--filter code]` measures the two
+history values again with only the units inside the window (`kota/datewindow.py`):
+
+- A unit counts when its author time `t` is in start < t <= end: the start is out and the end is
+  in, as for the age slices (`kota/stages/ages.py`). Two windows that share an end count a unit
+  on that end once.
+- Each end is `YYYY-MM-DD` (00:00:00 of that day) or `YYYY-MM-DDTHH:MM:SS`. An empty side is
+  open (`..2020-01-01`, `2020-01-01..`). A window with start >= end is refused.
+- A unit with no author time counts in no window. The whole history (`all`) counts every unit.
+- The subsystems of each file are those of the whole history, so a window changes the counted
+  units only.
+- The rows go to `tables/extra/` with a `date_window` column (`all` for the whole history). The
+  explorer puts them under the keys that end in `@<window>`, with no firm units, no person or firm
+  curves and no expert-rule sweep (page size), and lets the reader select the window.
+- The surviving-code values get no date window: they count one snapshot at the tag. The measure
+  stage refuses a window for them.
+
+KOTA has no preset window. The windows of a run are the ones that the stage was run with.
 
 ## Sources of the history values
 
