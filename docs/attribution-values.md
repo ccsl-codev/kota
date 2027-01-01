@@ -82,7 +82,7 @@ the extra subsystem rules (`python -m kota.stages.extra_rule`) and the unit filt
 | Extra subsystem rules and the unit filter `code` (`tables/extra/`) | Yes | Yes | Yes |
 | Expert-rule sweep (`scripts/sweep.py`: several τ and the DOA rule) | Yes | No | No |
 | Age slices, heat tree, type mix | `cregit-tokens` only | No | No |
-| Survival (alive / added units of a holder) | Not a measure of these values | In the all-time view only (`contribution`) | No: a file change does not survive |
+| Survival ratio per holder (alive / added token lineages) | No: no contributed count in the same unit | In the all-time view only (`contribution`) | No: a file change does not survive |
 
 The DOA rule does not apply to the history values: its history covers the files of the tag only,
 so a deleted file would have no expert. `measure` raises an error for that pair, and
@@ -92,6 +92,29 @@ factor of a history value counts deleted files in the files that can become orph
 For `history-commits`, a commit that changes n files counts n times, and the sum over a
 subsystem counts file changes, not distinct commits. The files table column `commits` gives the
 distinct commits of each file.
+
+## Survival ratio per holder
+
+The survival ratio of a holder is its surviving units / its contributed units. The numerator and
+the denominator must count the same unit. KOTA uses the two integer columns of the all-time
+`contribution` table (`kota.stages.history_measures`): `alive` (token lineages of the holder that
+are alive at the tag) / `added` (all token lineages of the holder). Both come from the same
+lineages with the same credit (first birth), so `alive <= added` and the ratio is from 0 to 1.
+A holder with 0 units added has no ratio (none, not 0 and not infinite).
+
+Other pairs are not used:
+
+- `cregit-tokens` / `history-token-lineages`: both count tokens, but cregit credits a token in
+  another way than the lineage credit (first birth through moves). So a holder can have more
+  cregit tokens than lineages, or cregit tokens and no lineage.
+- The two blame values count lines. No contributed value counts lines, so they have no ratio.
+- `history-commits` counts file changes. A file change does not survive, so it has no ratio.
+
+The explorer (`kota/site/alltime.py`, `surv`) keeps the two integers for the `SURVIVAL_HOLDERS`
+holders of each layer with the most tokens added, per subsystem for the affiliations of
+`DETAIL_AFFS` and for the kernel row of the others (page size), and shows the ratio on the
+Subsystem page. Its decimal is for display only. A ratio that is not exactly 0 or 1 never shows
+as 0.000 or 1.000: it shows as `< 0.001` or `> 0.999`, and two integer comparisons decide this.
 
 ## Tests
 

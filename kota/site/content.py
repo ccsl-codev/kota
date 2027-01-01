@@ -210,6 +210,13 @@ MEANINGS = {
     "fate": "Fate of the code of a group of holders: of the tokens that the group added, the shares that are "
             "alive, removed by the same firm, removed by another firm, removed by a non-firm, and removed with "
             "no known remover. Leavers have no commit in the months before the tag; active holders have one.",
+    "survival": "Survival ratio of a holder: the tokens of the holder that are alive at the tag (surviving "
+                "units) / the tokens that the holder ever added (contributed units). Both counts are token "
+                "lineages of the full token history, with the credit to the first birth, so they count the same "
+                "unit and the ratio is from 0 to 1. It is 1 when all tokens of the holder are alive and 0 when "
+                "none are. A holder with 0 tokens added has no ratio (none). The surviving count is the token "
+                "lineages alive at the tag, not the surviving code of cregit-tokens or of the blame values. "
+                "KOTA sets no limit on it.",
     "slice": "An age slice holds the surviving units whose author time is in one period. The measures of a "
              "slice use the units of that slice only, with the same definitions as for the whole subsystem.",
     "slice_share": "Share of a slice: the units of the slice / all units of the subsystem.",
@@ -256,7 +263,7 @@ MEANING_NAMES = {
     "cr1": "CR1", "cr4": "CR4", "cr10": "CR10", "coverage": "firm coverage", "ratio": "ratio",
     "log2_ratio": "log2 ratio", "reversed": "reversed", "alltime": "all-time and surviving",
     "tokens": "tokens added, alive, deleted", "self_deletion": "self-deletion and removal by the author",
-    "fate": "fate of the code", "slice": "age slice", "slice_share": "share of a slice",
+    "fate": "fate of the code", "survival": "survival ratio", "slice": "age slice", "slice_share": "share of a slice",
     "top_firm_share": "share of the largest firm", "commits": "commits", "active": "active holders",
     "top1_commits": "share of the top firm (commits)", "trailers": "trailers",
     "trailer_ef": "persons or firms with 50%", "self_review": "self-review share", "pf_folder": "PF of a folder",

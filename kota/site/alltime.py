@@ -29,6 +29,15 @@ Each ``fate`` table also has ``rk_<share>`` for the shares of ``FATE_COUNTS``: t
 subsystem among all subsystems of the rule with a row of the same layer and group, from the integer
 token counts of ``fate`` (count / ``units``). The kernel row and the deleted paths have no rank.
 
+``surv``: the survival ratio per holder. For the ``SURVIVAL_HOLDERS`` holders of each layer with
+the most tokens added (ties: more tokens alive first), the two integer counts of ``contribution``:
+``added`` (the token lineages that the holder contributed) and ``alive`` (those of them alive at the
+tag). The survival ratio is alive / added (``survival_ratio``, an exact ``Fraction``); the page stores
+the two integers, so the ratio has no rounding. ``p`` holds ``added, alive`` pairs (persons, as
+ranks only), ``f`` holds ``firm, added, alive`` triples, one list per row of ``i``. A holder with 0
+tokens added is not a holder of contribution concentration and has no row. Like ``mats``, the
+affiliations of ``DETAIL_AFFS`` have a row per subsystem, the others the kernel row only (page size).
+
 ``holders`` (kernel-wide, the same under each rule) holds the largest firms by name and the largest
 persons as anonymous ranks only, with no id. Firms are indices into the release's firm list.
 """
@@ -55,6 +64,7 @@ KERNEL_PAIRS = 25
 TOP_HOLDERS = 20
 HOLDER_RULE = "maintainers-section"
 DETAIL_AFFS = ("orgdb-4.9",)
+SURVIVAL_HOLDERS = 10
 METRIC_COLS = {
     "person": [("tf", "truck_factor"), ("pony", "pony_factor"), ("hhi", "hhi"), ("eff", "effective_holders"),
                ("gini", "gini"), ("holders", "holders"), ("units", "units")],
@@ -149,6 +159,43 @@ def fate_share(part, units) -> Fraction | None:
     return Fraction(part, units)
 
 
+def survival_ratio(alive, added) -> Fraction | None:
+    """The survival ratio of one holder: surviving units / contributed units, as an exact fraction.
+
+    None (no ratio) when the holder contributed no unit, or when a count is not an integer."""
+    if not (_int(alive) and _int(added)) or added <= 0:
+        return None
+    return Fraction(alive, added)
+
+
+def survival_rows(con, contribution: str, index: dict[str, dict[str, int]], fid, kernel_only: bool,
+                  n: int = SURVIVAL_HOLDERS) -> dict[str, dict]:
+    """Per rule, the ``surv`` table: the ``n`` holders of each layer with the most tokens added."""
+    where = f"AND subsystem = {_lit(KERNEL)}" if kernel_only else ""
+    out: dict[str, dict] = {}
+    rows: dict = {}
+    for rule, sub, layer, h, a, v in con.execute(f"""
+            SELECT subsystem_rule, subsystem, layer, holder, added, alive FROM (
+                SELECT *, row_number() OVER (PARTITION BY subsystem_rule, subsystem, layer
+                                             ORDER BY added DESC, alive DESC, holder) AS k
+                FROM read_parquet({contribution}) WHERE added > 0 {where})
+            WHERE k <= {int(n)} ORDER BY subsystem_rule, subsystem, layer, k""").fetchall():
+        i = _index(index[rule], sub) if rule in index else None
+        if i is None:
+            continue
+        r = rows.setdefault((rule, i), {"p": [], "f": []})
+        if layer == "person":
+            r["p"] += [int(a), int(v)]
+        elif layer == "firm":
+            r["f"] += [fid(h), int(a), int(v)]
+    for (rule, i), r in sorted(rows.items()):
+        t = out.setdefault(rule, {"i": [], "p": [], "f": []})
+        t["i"].append(i)
+        t["p"].append(r["p"])
+        t["f"].append(r["f"])
+    return out
+
+
 def matrix(pairs: dict[tuple[str, str], int], is_firm: dict[str, bool], n_firms: int,
            fid) -> tuple[list[int], list[int]]:
     """The categories (firm indices, ``OTHER`` last) and the row-major matrix remover x original.
@@ -187,7 +234,7 @@ def alltime_view(con, run: Path, names: dict[str, list[str]], fid,
     stats = json.loads(stats_p.read_text()) if stats_p.is_file() else {}
     out: dict = {"meta": {k: stats.get(k) for k in ("tag_time", "leaver_cutoff", "leaver_months", "tokens", "paths",
                                                      "path_sources")},
-                 "affs": {}}
+                 "survival_holders": SURVIVAL_HOLDERS, "affs": {}}
     srcs: list[str] = []
     for aff_dir in sorted(p for p in root.iterdir() if p.is_dir() and (p / "contribution.parquet").is_file()):
         aff = aff_dir.name
@@ -295,6 +342,10 @@ def alltime_view(con, run: Path, names: dict[str, list[str]], fid,
                            key=lambda x: (-x[0], x[1], x[2]))[:KERNEL_PAIRS if i == -1 else PAIRS]
             for n, r, o in cross:
                 _push(t["pairs"], {"i": i, "r": fid(r), "o": fid(o), "n": n, "s": shares[(rule, sub, r, o)]})
+        surv = survival_rows(con, P["contribution"], index, fid, aff not in detail_affs)
+        for rule in surv:
+            if rule_of(rule) is not None:
+                rules[rule]["surv"] = surv[rule]
         out["affs"][aff] = {"detail": aff in detail_affs, "attribution": meta[0], "credit": meta[1], "identity": meta[2], "expert_rule": meta[3],
                             "tau": meta[4], "rules": rules, "holders": holders(con, P, fid)}
     return (out if out["affs"] else None), srcs

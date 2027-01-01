@@ -80,7 +80,7 @@
   }
   const atEqual = (s, label) => el('p', { class: 'equal-holders' }, `Equal-holders unit, ${label}: all-time, the person layer ${equalHolders(s.a_p_eff, 'persons')} and the firm layer ${equalHolders(s.a_f_eff, 'firms')}; ` +
     `surviving, the person layer ${equalHolders(s.s_p_eff, 'persons')} and the firm layer ${equalHolders(s.s_f_eff, 'firms')}.`);
-  const AT_MEANINGS = ['alltime', 'tokens', 'self_deletion', 'fate', 'holders', 'tf', 'ef', 'hhi', 'eff', 'gini', 'ratio', 'log2_ratio', 'reversed'];
+  const AT_MEANINGS = ['alltime', 'tokens', 'self_deletion', 'fate', 'survival', 'holders', 'tf', 'ef', 'hhi', 'eff', 'gini', 'ratio', 'log2_ratio', 'reversed'];
   // Exact positions of the shares of the tiles among all subsystems of the rule table t (i >= 0):
   // deleted / added, same firm / firm code, same person / removed.
   const ATSHARE = new WeakMap();
@@ -159,6 +159,48 @@
       { key: 'u', label: 'tokens added', num: true, fmt: fBig }, { key: 'bar', label: 'fate of the tokens', cell: fateBar },
       ...FATE_PARTS.map(([k, l]) => ({ key: k, label: l, num: true, cell: (x) => withPos(fPct(x[k]), fatePos(x._tab, i, k)) }))], rows));
   }
+  // The survival ratio of one holder: surviving units / contributed units (alive / added token
+  // lineages). None when the holder contributed no unit. The decimal is for display only: the page
+  // keeps the two integer counts and orders no row by the decimal.
+  const survival = (alive, added) => (isInt(alive) && isInt(added) && added > 0 ? alive / added : null);
+  const fSurv = (alive, added) => {
+    const x = survival(alive, added);
+    return x === null ? 'none'
+      : alive > 0 && 1000 * alive < added ? '< 0.001'
+      : alive < added && 1000 * alive > 999 * added ? '> 0.999'
+      : fNum(x, 3);
+  };
+  const SURV_ROUND = 'The survival ratio is alive / added, two integer counts of token lineages. The page shows it as a decimal with 3 digits, rounded for display only; the integer counts are in the table, and no order on the page uses the rounded decimal. A ratio above 0.999 and below 1 shows as “> 0.999”, and a ratio above 0 and below 0.001 shows as “< 0.001”, so 1.000 shows only for the exact value 1 and 0.000 only for the exact value 0. A holder with 0 tokens added has no ratio (none), not 0 and not an infinite value.';
+  function atSurvival(rel, x, s, i) {
+    const t = x.t.surv;
+    const j = t ? t.i.indexOf(i) : -1;
+    if (j < 0) {
+      const det = Object.keys(x.at.affs).filter((k) => x.at.affs[k].detail).join(', ') || 'no affiliation';
+      return el('p', { class: 'caption', text: x.a.detail || i === -1 ? 'No survival rows for this code.'
+        : `The file holds the survival ratio of the holders of each subsystem for ${det} only (page size). Select that affiliation in the settings.` });
+    }
+    const all = { who: 'all holders together', added: s ? s.added : null, alive: s ? s.alive : null };
+    const rows = (flat, step, firms) => {
+      const out = [all];
+      for (let k = 0; k < flat.length; k += step) {
+        const o = firms ? { who: atFirm(rel, flat[k]), added: flat[k + 1], alive: flat[k + 2] } : { who: `P${k / step + 1}`, added: flat[k], alive: flat[k + 1] };
+        out.push(Object.assign(o, { rank: k / step + 1 }));
+      }
+      return out;
+    };
+    const cols = (who) => [{ key: 'rank', label: 'rank by tokens added', num: true, fmt: (k) => (k == null ? '–' : fInt(k)) }, { key: 'who', label: who },
+      { key: 'added', label: 'tokens added (contributed)', num: true, fmt: fInt }, { key: 'alive', label: 'tokens alive at the tag (surviving)', num: true, fmt: fInt },
+      { key: 'r', label: 'survival ratio (alive / added)', num: true, cell: (o) => fSurv(o.alive, o.added) }];
+    const fr = rows(t.f[j], 3, true), pr = rows(t.p[j], 2, false);
+    return el('div', null,
+      el('div', { class: 'grid2' },
+        el('div', null, el('h4', { text: `Firm layer: the ${fInt(fr.length - 1)} holders with the most tokens added` }), table(cols('firm or pseudo holder'), fr)),
+        el('div', null, el('h4', { text: `Person layer: the ${fInt(pr.length - 1)} holders with the most tokens added` }), table(cols('person (anonymous rank)'), pr))),
+      el('p', { class: 'caption', text: `Each layer lists its ${fInt(SURV_N(x))} holders with the most tokens added in this code (ties: more tokens alive first). P1 here is the person with the most tokens added; it is not the P1 of “Largest holders”, which ranks the surviving units of the selected attribution. Pseudo holders (independent, free-provider, pre-git-import, unknown) are rows of their own on the firm layer; they are not firms. The row “all holders together” is the sum over all holders of the person layer. The survival ratio of one holder has no position: a position compares subsystems, not holders. KOTA sets no limit on the survival ratio.` }),
+      el('p', { class: 'caption', text: SURV_ROUND }),
+      meaningList(['survival']));
+  }
+  const SURV_N = (x) => x.at.survival_holders || 10;
   function atHolders(rel, h, key, firms) {
     const t = h[key];
     if (!t || !t.rank.length) return el('p', { class: 'caption', text: 'No rows.' });
@@ -166,6 +208,7 @@
     const cols = [firms ? { key: 'firm', label: 'firm', fmt: (f) => atFirm(rel, f) } : { key: 'rank', label: 'person', fmt: (k) => `P${k}` },
       { key: 'added', label: 'tokens added', num: true, fmt: fBig }, { key: 'alive', label: 'alive', num: true, fmt: fBig },
       { key: 'deleted_share', label: 'deleted share', num: true, fmt: (x) => fPct(x) },
+      { key: 'surv', label: 'survival ratio (alive / added)', num: true, cell: (o) => fSurv(o.alive, o.added) },
       { key: 'leaver', label: 'leaver', fmt: (x) => (x === true ? 'yes' : x === false ? 'no' : '–') }];
     if (firms) cols.push({ key: 'last_year', label: 'last commit', num: true, fmt: (x) => (x == null ? '–' : String(x)) });
     cols.push({ key: 'same_firm', label: 'removed by the same firm', num: true, fmt: fBig },
@@ -239,6 +282,7 @@
       el('h3', { text: 'Largest firms by tokens ever added' }), atHolders(rel, h, 'firm_top', true),
       el('h3', { text: 'Largest persons by tokens ever added' }), atHolders(rel, h, 'person_top', false),
       el('p', { class: 'caption', text: 'Persons are anonymous ranks (P1 is the person with the most tokens added); the page holds no person id or name.' }),
+      el('p', { class: 'caption', text: SURV_ROUND }),
       meaningBlock(AT_MEANINGS));
     atAdd(root, el('h2', { id: 'at-deletes', text: 'Who deletes whose code' }),
       el('p', { class: 'small', text: `Rows are the firm of the remover; columns are the firm of the original author. The ${fInt(x.t.mats.f[x.t.mats.i.indexOf(-1)] ? x.t.mats.f[x.t.mats.i.indexOf(-1)].length : 0)} groups are the 10 firms that removed or lost the most tokens, then each non-firm, then the other firms together. A cell is the count of removed tokens; the shade is the share of the column (the removed tokens of the original firm). The diagonal is self-deletion.` }),
@@ -289,5 +333,8 @@
       ...(x.a.detail ? [atMatrix(rel, x.t, r.i), el('h3', { text: 'Largest cross-firm pairs' }), atPairs(rel, x.t, r.i, 8)]
         : [el('p', { class: 'caption', text: `The file holds the matrix and the pairs of each subsystem for ${Object.keys(x.at.affs).filter((k) => x.at.affs[k].detail).join(', ') || 'no affiliation'} only (page size). Select that affiliation in the settings.` })]),
       el('h3', { text: "Fate of leavers' code" }), atFate(x.t, r.i),
+      el('h3', { id: 'sec-survival', text: 'Survival ratio per holder' }),
+      el('p', { class: 'small', text: 'Per holder, the tokens alive at the tag (surviving) / the tokens that the holder ever added (contributed), on the person layer and the firm layer. Both counts are token lineages of the same full token history, with the credit to the first birth, so the two counts are in one unit. The surviving count is the token lineages alive at the tag; it is not the surviving code of cregit-tokens or of the blame values.' }),
+      atSurvival(rel, x, s, r.i),
       el('p', { class: 'small' }, el('a', { href: linkTo({ view: 'history' }), target: '_self' }, 'Open the History page'), ' for the kernel-wide values and the method.'));
   }

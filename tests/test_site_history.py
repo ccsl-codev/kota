@@ -387,3 +387,127 @@ def test_patch_flow_rows_have_exact_ranks_and_no_owner_ids(tmp_path):
     # the list stops at 50 owners: a top share, but no HHI and no effective holders
     assert rk("tiny", "person") == (3, None, None)
     assert rk("net", "firm") == (2, 2, 1) and rk("sound", "firm") == (1, 1, 2)
+
+
+def test_survival_ratio_is_exact_and_none_without_contributed_units():
+    from fractions import Fraction
+
+    from kota.site.alltime import survival_ratio
+    assert survival_ratio(450, 700) == Fraction(9, 14)
+    assert survival_ratio(0, 40) == 0 and survival_ratio(0, 40) is not None
+    assert survival_ratio(5, 5) == 1
+    # 0 contributed units: no ratio (none), not 0 and not infinite
+    assert survival_ratio(0, 0) is None and survival_ratio(3, 0) is None
+    # a count that is not an integer gives no ratio: no float decides it
+    assert survival_ratio(1.0, 2) is None and survival_ratio(1, 2.0) is None and survival_ratio(True, 2) is None
+    assert survival_ratio(None, 2) is None
+
+
+def test_survival_rows_per_holder_on_both_layers(histpage):
+    _, rel, at = histpage
+    from fractions import Fraction
+
+    from kota.site.alltime import SURVIVAL_HOLDERS, survival_ratio
+    assert at["survival_holders"] == SURVIVAL_HOLDERS == 10
+    firm = lambda f: rel["firm_ids"][f]  # noqa: E731
+    for rule in RULES:
+        t = at["affs"]["orgdb-4.9"]["rules"][rule]["surv"]
+        net = rel["names"][rule].index("net")
+        assert t["i"] == sorted(t["i"]) and set(t["i"]) == {-2, -1, net}
+        row = {i: (p, f) for i, p, f in zip(t["i"], t["p"], t["f"])}
+        p, f = row[-1]
+        # persons: (added, alive) pairs, largest added first; firms: (firm, added, alive), pseudo holders too
+        assert p == [700, 450, 300, 70]
+        assert [(firm(f[k]), f[k + 1], f[k + 2]) for k in range(0, len(f), 3)] == [
+            ("acme", 600, 400), ("globex", 300, 100), ("independent", 100, 20)]
+        assert row[net] == ([500, 350], [rel["firm_ids"].index("acme"), 500, 350])
+        assert [survival_ratio(p[k + 1], p[k]) for k in range(0, 4, 2)] == [Fraction(450, 700), Fraction(70, 300)]
+        # a holder with no surviving token has the ratio 0, not none
+        d, _ = row[-2]
+        assert d == [40, 0] and survival_ratio(d[1], d[0]) == 0
+
+
+def test_survival_rows_of_other_affiliations_have_the_kernel_row_only(histpage):
+    html, _, at = histpage
+    t = at["affs"]["orgdb-4.9-parent"]["rules"]["maintainers-list"]["surv"]
+    assert t["i"] == [-1] and t["p"] == [[700, 450, 300, 70]]
+    text = json.dumps(at)
+    assert not any(p in text for p in PERSONS) and not any(p in html for p in PERSONS)
+
+
+def test_survival_rows_keep_the_largest_holders(tmp_path):
+    from kota.site.alltime import survival_rows
+    p = tmp_path / "contribution.parquet"
+    # 12 persons in "a": added 12 ... 1; persons 10 and 11 tie on added (3) and differ on alive
+    data = [("a", PERSONS[k], "person", 12 - k if k < 10 else 3, (12 - k) // 2 if k < 10 else k - 9) for k in range(12)]
+    data += [("a", "acme", "firm", 7, 7), ("a", "globex", "firm", 7, 1), ("a", "hooli", "firm", 0, 0),
+             ("(all)", "acme", "firm", 9, 3), ("x", "acme", "firm", 4, 4)]
+    _write(p, [{**K, "affiliation": "orgdb-4.9", "subsystem_rule": r, "subsystem": s, "layer": l, "holder": h,
+                "is_firm": h in FIRMS if l == "firm" else None, "added": a, "alive": v, "deleted": a - v,
+                "deleted_share": 0.0, "added_share": 0.0, "alive_share": 0.0}
+               for r in ("r", "other") for s, h, l, a, v in data])
+    fids = {"acme": 0, "globex": 1, "hooli": 2}
+    with duckdb.connect() as con:
+        out = survival_rows(con, f"'{p}'", {"r": {"a": 0}}, fids.get, kernel_only=False, n=10)
+        kern = survival_rows(con, f"'{p}'", {"r": {"a": 0}}, fids.get, kernel_only=True, n=10)
+    # only the rules of the page; subsystem "x" is not a name of the rule
+    assert set(out) == {"r"} and out["r"]["i"] == [-1, 0]
+    p0, f0 = out["r"]["p"][1], out["r"]["f"][1]
+    pairs = [(p0[k], p0[k + 1]) for k in range(0, len(p0), 2)]
+    assert len(pairs) == 10 and [a for a, _ in pairs] == [12, 11, 10, 9, 8, 7, 6, 5, 4, 3]
+    # three persons with 3 tokens added: the one with more tokens alive comes first, so the pseudonym key
+    # does not decide which values are in the list
+    assert pairs == [(12, 6), (11, 5), (10, 5), (9, 4), (8, 4), (7, 3), (6, 3), (5, 2), (4, 2), (3, 2)]
+    # a holder with 0 tokens added has no row
+    assert f0 == [0, 7, 7, 1, 7, 1] and 2 not in f0[::3]
+    assert kern["r"] == {"i": [-1], "p": [[]], "f": [[0, 9, 3]]}
+
+
+def test_subsystem_page_shows_the_survival_ratio_per_holder(histpage):
+    from pathlib import Path
+
+    from kota.site import content
+    js = (Path(site.__file__).parent / "histview.js").read_text()
+    app = (Path(site.__file__).parent / "app.js").read_text()
+    html, _, _ = histpage
+    # the Subsystem page section, both layers, and the ratio column on the History page tables
+    assert "el('h3', { id: 'sec-survival', text: 'Survival ratio per holder' })" in js
+    assert "atSurvival(rel, x, s, r.i)" in js
+    assert "const fr = rows(t.f[j], 3, true), pr = rows(t.p[j], 2, false);" in js
+    assert js.count("label: 'survival ratio (alive / added)'") == 2
+    assert "['sec-survival', 'Survival ratio']" in app
+    # none for 0 contributed units; the decimal is for display only
+    assert "added > 0 ? alive / added : null" in js and "x === null ? 'none'" in js
+    assert "rounded for display only" in js and "A holder with 0 tokens added has no ratio (none), not 0 and not an infinite value." in js
+    assert "The survival ratio of one holder has no position" in js and "KOTA sets no limit on the survival ratio." in js
+    assert "A holder with 0 tokens added has no ratio (none)." in content.MEANINGS["survival"]
+    assert content.MEANING_NAMES["survival"] == "survival ratio"
+    assert "survival ratio" in html.lower()
+
+
+def test_survival_display_shows_0_and_1_only_for_the_exact_values():
+    import re
+    import shutil
+    import subprocess
+    from pathlib import Path
+    js = (Path(site.__file__).parent / "histview.js").read_text()
+    app = (Path(site.__file__).parent / "app.js").read_text()
+    # integer comparisons decide the two ends; the decimal is for display only
+    assert ": alive > 0 && 1000 * alive < added ? '< 0.001'" in js
+    assert ": alive < added && 1000 * alive > 999 * added ? '> 0.999'" in js
+    assert "so 1.000 shows only for the exact value 1 and 0.000 only for the exact value 0." in js
+    cases = [(0, 40), (1, 40), (1, 1000), (1, 1001), (1, 2001), (999, 1000), (1000, 1001), (1999, 2000),
+             (2000, 2001), (5, 5), (450, 700), (0, 0), (3, 0), (3873387, 4286771), (123456788, 123456789)]
+    want = ["0.000", "0.025", "0.001", "< 0.001", "< 0.001", "0.999", "> 0.999", "> 0.999",
+            "> 0.999", "1.000", "0.643", "none", "none", "0.904", "> 0.999"]
+    node = shutil.which("node")
+    if node is None:
+        return
+    src = "\n".join([
+        re.search(r"^  const isNum = .*$", app, re.M).group(0),
+        re.search(r"^  const fNum = .*$", app, re.M).group(0),
+        re.search(r"^  const isInt = .*$", app, re.M).group(0),
+        js[js.index("  const survival = "):js.index("  const SURV_ROUND = ")],
+        f"console.log(JSON.stringify({json.dumps(cases)}.map(([a, b]) => fSurv(a, b))));"])
+    out = subprocess.run([node, "-e", src], capture_output=True, text=True, check=True).stdout
+    assert json.loads(out) == want

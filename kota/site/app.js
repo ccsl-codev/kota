@@ -1272,7 +1272,7 @@
         (inc.has(r.i) ? ` · number ${fInt(pos + 1)} of the ${fInt(order.length)} included subsystems by units` : ' · this subsystem is not in the selection'),
         inc.has(r.i) ? null : [' ', el('button', { class: 'link', type: 'button', onclick: () => { const s = new Set(inc); s.add(r.i); setIncluded(s); } }, 'Include it')]));
     const nav = [['sec-measures', 'Measures'], ['sec-holders', 'Largest holders'], ['sec-curves', 'Curves'], ['sec-tree', 'Folders'],
-      ['sec-orgs', 'Organizations'], ['sec-history', 'History'], ['sec-alltime', 'All-time code'], ['sec-flow', 'Patch flow'], ['sec-compare', 'Releases']];
+      ['sec-orgs', 'Organizations'], ['sec-history', 'History'], ['sec-alltime', 'All-time code'], ['sec-survival', 'Survival ratio'], ['sec-flow', 'Patch flow'], ['sec-compare', 'Releases']];
     root.append(el('nav', { class: 'toc', 'aria-label': 'Parts of the subsystem page' }, nav.map(([id, t], j) => [j ? ' · ' : '', el('a', { href: '#', target: '_self', onclick: (e) => { e.preventDefault(); const t2 = document.getElementById(id); if (t2) t2.scrollIntoView(); } }, t)])));
     root.append(el('div', { class: 'tiles' },
       tile(fInt(r.units), 'units'), tile(fInt(r.files), 'files'), tile(fInt(r.p_holders), 'persons'), tile(fInt(r.f_holders), 'firms'),
@@ -1393,7 +1393,7 @@
     // comparison
     root.append(el('h2', { id: 'sec-compare', text: 'Releases compared' }), compareSection(r));
     root.append(notes({
-      shows: 'One subsystem of the rule: its MAINTAINERS entry, the measures of both layers, the largest firms and persons, the top-k and Lorenz curves, its folders in the heat tree, its organizations, its history views, the trees that carried its patches, and the same measures in the other releases of this file.',
+      shows: 'One subsystem of the rule: its MAINTAINERS entry, the measures of both layers, the largest firms and persons, the top-k and Lorenz curves, its folders in the heat tree, its organizations, its history views, its all-time code with the survival ratio per holder, the trees that carried its patches, and the same measures in the other releases of this file.',
       read: [
         'Choose a subsystem with the name field, or step through the included subsystems with “larger” and “smaller”. The page can show a subsystem that is not in the selection; then a note says so.',
         'Blue is persons and orange is firms. Persons appear only as anonymous ranks (P1 is the person with the most units). “Share of the firm units” leaves out the pseudo holders; “share of all units” does not.',
@@ -2144,6 +2144,7 @@
     ['Top-k curve', 'The share of the units that the k largest holders hold together, for k from 1 to the number of holders.'],
     ['CR1, CR4, CR10', 'Concentration ratios: the share of the 1, 4 or 10 largest holders.'],
     ['Age slice', 'The surviving units whose author time falls in one period before the tag (for example 1-2 years before the tag).'],
+    ['Survival ratio', 'Of one holder: the tokens alive at the tag (surviving units) / the tokens that the holder ever added (contributed units), both counted as token lineages of the full token history. A holder with 0 tokens added has no ratio (none). The Subsystem page shows it per holder in “All-time code, deletions and fate”.'],
     ['Trailer', 'A footer line of a commit message, for example “Reviewed-by: name <address>”.'],
     ['Self-review share', 'Of the Reviewed-by or Acked-by trailers where the reviewer and the author both map to a firm and are not the same person: the share where it is the same firm.'],
     ['Patch flow', 'The trees (git repositories and branches) that carry patches into the mainline, and the merges between them.'],
