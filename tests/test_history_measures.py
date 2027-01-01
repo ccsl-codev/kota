@@ -262,3 +262,117 @@ def test_held_memory_adds_the_process_memory():
             return 1.0
 
     assert hm.HeldMemory(System()).mem_available_gb() > 1.0
+
+
+# The attribution values of contribution concentration (kota.sources.token_history).
+
+from kota.sources import token_history as th  # noqa: E402
+from kota.stages.measure import measure  # noqa: E402
+
+COMPARED = [m for m in hm.METRICS] + ["pony_factor", "tf_ratio", "log2_ratio"]
+
+
+def units_of(path):
+    return read(path)
+
+
+def measure_units(units, attribution, out):
+    existing = sorted({r["path"] for r in units_of(units) if r["at_tag"]})
+    return measure(units, release="v-test", attribution=attribution,
+                   subsystems=[hm.HistoryPathAdapter(FileMap(), existing)], identity=FakeIdentity(),
+                   affiliation=FakeAffiliation(), out_dir=out, memory_limit="1GB")
+
+
+def test_lineage_units_give_the_alltime_measures_of_the_history_stage(inputs, tmp_path):
+    history, commits = inputs
+    _, out = run(history, commits, tmp_path / "hm")
+    units = th.write_lineage_units(tmp_path / "hm" / "lineages" / "part-*.parquet", commits,
+                                   tmp_path / "lineage-units.parquet", memory_limit="1GB")
+    rows = units_of(units)
+    assert sum(r["count"] for r in rows) == 19
+    assert {r["commit"] for r in rows} == {"os1", "os2", "os3", "os5"}
+    assert by([r for r in rows if r["path"] == "drv/b.c"], "commit")["os3"]["count"] == 3
+    assert {r["path"]: r["at_tag"] for r in rows} == {
+        "drv/a.c": True, "drv/b.c": True, "drv/sub/d.c": True, "lib/c.c": True,
+        "old/x.c": False, "drv/gone.c": False, "drv/sub/old.c": False}
+    paths = measure_units(units, th.LINEAGE_ATTRIBUTION, tmp_path / "m")
+    got = by(read(paths["metrics"]), "subsystem", "layer")
+    want = by(read(out / "metrics.parquet"), "subsystem", "layer")
+    assert set(got) == set(want) and (hm.DELETED_PATH, "person") in got
+    for k, w in want.items():
+        for m in COMPARED:
+            assert got[k][m] == w[f"alltime_{m}"], (k, m)
+
+
+def test_commit_units_are_file_changes_of_added_and_removed_tokens(inputs, tmp_path):
+    history, commits = inputs
+    units = th.write_commit_units(history, commits, tmp_path / "commit-units.parquet", memory_limit="1GB")
+    rows = units_of(units)
+    assert sorted((r["path"], r["commit"], r["count"], r["at_tag"]) for r in rows) == sorted([
+        ("drv/a.c", "os1", 1, True), ("drv/a.c", "os2", 1, True), ("drv/a.c", "os6", 1, True),
+        ("drv/b.c", "os2", 1, True), ("drv/sub/d.c", "os2", 1, True),
+        ("lib/c.c", "os5", 1, True), ("lib/c.c", "os1", 1, True),
+        ("old/x.c", "os3", 1, False), ("old/x.c", "os2", 1, False),
+        ("drv/gone.c", "os1", 1, False), ("drv/gone.c", "os2", 1, False),
+        ("drv/sub/old.c", "os2", 1, False), ("drv/sub/old.c", "os4", 1, False)])
+    assert by([r for r in rows if r["path"] == "drv/a.c"], "commit")["os6"]["author_name"] == "Ann A"
+
+
+def test_commit_units_do_not_depend_on_the_chunks(inputs, tmp_path):
+    history, commits = inputs
+    one = units_of(th.write_commit_units(history, commits, tmp_path / "one.parquet", memory_limit="1GB"))
+    three = units_of(th.write_commit_units(history, commits, tmp_path / "three.parquet",
+                                           memory_limit="1GB", chunks=3))
+    assert sorted(map(str, one)) == sorted(map(str, three))
+
+
+def test_the_measures_run_on_commit_units(inputs, tmp_path):
+    history, commits = inputs
+    units = th.write_commit_units(history, commits, tmp_path / "commit-units.parquet", memory_limit="1GB")
+    paths = measure_units(units, th.COMMIT_ATTRIBUTION, tmp_path / "m")
+    holders = read(paths["holders"])
+    person = {(r["subsystem"], r["holder"]): r["units"] for r in holders if r["layer"] == "person"}
+    assert {h: u for (s, h), u in person.items() if s == ALL} == {"p-a": 4, "p-b": 6, "p-c": 2, "p-d": 1}
+    assert {h: u for (s, h), u in person.items() if s == "A"} == {"p-a": 3, "p-b": 3}
+    assert {h: u for (s, h), u in person.items() if s == "B"} == {"p-b": 2, "p-c": 1}
+    firm = {r["holder"]: r["units"] for r in holders if r["layer"] == "firm" and r["subsystem"] == ALL}
+    assert firm == {"corp": 5, "other": 6, INDEPENDENT: 2}
+    rows = by(read(paths["metrics"]), "subsystem", "layer")
+    a = rows["A", "person"]
+    assert (a["files"], a["units"], a["holders"], a["attribution"]) == (3, 6, 2, th.COMMIT_ATTRIBUTION)
+    assert a["hhi"] == pytest.approx(0.5) and a["effective_holders"] == pytest.approx(2.0)
+    assert a["elephant_factor"] == 1 and a["pony_factor"] == 1
+    assert (a["major_owners"], a["minor_owners"]) == (2, 0)
+    assert rows[ALL, "firm"]["units"] == 11 and rows[ALL, "firm"]["units_all"] == 13
+    files = by(read(paths["files"]), "path")
+    assert files["drv/gone.c"]["subsystems"] == ["A"] and files["drv/gone.c"]["commits"] == 2
+    assert files["old/x.c"]["subsystems"] == [hm.DELETED_PATH]
+
+
+def test_history_path_adapter_keeps_the_rule_name_and_resolves_deleted_paths():
+    adapter = hm.HistoryPathAdapter(FileMap(), PATHS_AT_TAG)
+    assert adapter.name == FileMap.name
+    assert adapter.subsystems("drv/a.c") == ["A"]
+    assert adapter.subsystems("drv/gone.c") == ["A"]
+    assert adapter.subsystems("drv/sub/old.c") == ["B"]
+    assert adapter.subsystems("old/x.c") == [hm.DELETED_PATH]
+
+
+@pytest.mark.parametrize("attribution", th.HISTORY_ATTRIBUTIONS)
+def test_doa_does_not_apply_to_the_history_attributions(inputs, tmp_path, attribution):
+    history, commits = inputs
+    units = th.write_commit_units(history, commits, tmp_path / "u.parquet", memory_limit="1GB")
+    with pytest.raises(ValueError, match="does not apply"):
+        measure(units, release="v-test", attribution=attribution, subsystems=[FileMap()],
+                identity=FakeIdentity(), affiliation=FakeAffiliation(), out_dir=tmp_path / "m",
+                expert_rules=[("doa-avelino-2016", None)], history=tmp_path / "history.parquet")
+
+
+def test_history_units_hold_no_other_columns_than_the_measure_stage_and_at_tag(inputs, tmp_path):
+    history, commits = inputs
+    _, _ = run(history, commits, tmp_path / "hm")
+    want = ["path", "commit", "author_name", "author_email", "author_time", "count", "at_tag"]
+    for units in (th.write_commit_units(history, commits, tmp_path / "c.parquet", memory_limit="1GB"),
+                  th.write_lineage_units(tmp_path / "hm" / "lineages" / "part-*.parquet", commits,
+                                         tmp_path / "l.parquet", memory_limit="1GB")):
+        assert list(units_of(units)[0]) == want

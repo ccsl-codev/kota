@@ -13,6 +13,7 @@ from kota.stages import tokens as t
 
 FIXTURES = Path(__file__).parent / "fixtures"
 KEY = b"runner-test-key"
+SURVIVING = ["cregit-tokens", "git-blame-lines-c100", "git-blame-lines-plain"]
 AUTHORS = [("Ann Example", "ann@example-corp.test"), ("Bo Sample", "bo@example-uni.test")]
 FILES = {
     "drivers/net/a.c": "int a;\nint b;\n",
@@ -112,6 +113,7 @@ class FakeSystem(runner.System):
 @pytest.fixture
 def env(tmp_path, mirror, ctp_repo, cregit, orgdb_cache):
     config = runner.load_config()
+    config["attributions"] = SURVIVING
     config["orgdb_cache"] = str(orgdb_cache)
     config["memory_limit"] = "256MB"
     config["tokens"].update(seed=None, reflink="auto", memory_limit="1GB", blame_jobs=1)
@@ -119,10 +121,10 @@ def env(tmp_path, mirror, ctp_repo, cregit, orgdb_cache):
     system = FakeSystem()
     work = tmp_path / "work"
 
-    def make(tag="v7.3", cfg=None):
-        return runner.Runner(tag, cfg or config, work_root=work, mirror=mirror, ctp_repo=ctp_repo,
-                             cregit_dir=cregit, cstart=Path("/bin/cstart"), paper_work=None,
-                             system=system, secret=KEY)
+    def make(tag="v7.3", cfg=None, runner_class=runner.Runner):
+        return runner_class(tag, cfg or config, work_root=work, mirror=mirror, ctp_repo=ctp_repo,
+                            cregit_dir=cregit, cstart=Path("/bin/cstart"), paper_work=None,
+                            system=system, secret=KEY)
 
     return {"make": make, "system": system, "work": work, "config": config, "mirror": mirror}
 
@@ -567,3 +569,166 @@ def test_pilone_alias_is_a_known_identity_but_not_a_default(tmp_path):
     (tmp_path / "c.json").write_text(json.dumps({"identities": ["pilone-alias-2026"]}))
     assert runner.load_config(tmp_path / "c.json")["identities"] == ["pilone-alias-2026"]
     assert runner.load_config()["identities"] == ["cregit-unify"]
+
+
+def write_history(env, tag="v7.3", extra=()):
+    """A token history, its commits table and its lineages, as the history stages leave them."""
+    from kota.stages import history_measures as hm
+
+    hist = env["work"] / "history" / tag
+    (hist / "replay").mkdir(parents=True)
+    rows = [("drivers/net/a.c", 1, "c1", None, 0), ("drivers/net/a.c", 2, "c1", "c2", None),
+            ("drivers/net/old.c", 1, "c2", "c3", None), ("fs/ext9/c.c", 1, "c2", None, 0),
+            ("fs/ext9/c.c", 2, "c3", None, 1), *extra]
+    with duckdb.connect() as con:
+        con.execute("CREATE TABLE h (file_path VARCHAR, token_id BIGINT, token VARCHAR, born_sha VARCHAR, "
+                    "died_sha VARCHAR, tip_index BIGINT, mainline_in_sha VARCHAR, mainline_out_ts BIGINT, "
+                    "origin_path VARCHAR, origin_token_id BIGINT, origin_born_sha VARCHAR)")
+        for path, tid, born, died, tip in rows:
+            con.execute("INSERT INTO h VALUES (?, ?, 'name|x', ?, ?, ?, ?, ?, ?, ?, ?)",
+                        [path, tid, born, died, tip, born, None if tip is not None else 5, path, tid, born])
+        con.execute(f"COPY h TO '{hist / 'replay' / 'history-moves.parquet'}' (FORMAT parquet)")
+        con.execute("CREATE TABLE c (sha VARCHAR, original_sha VARCHAR, author_name VARCHAR, "
+                    "author_email VARCHAR, author_time TIMESTAMP)")
+        for i, sha in enumerate(("c1", "c2", "c3")):
+            name, email = AUTHORS[i % 2]
+            con.execute("INSERT INTO c VALUES (?, ?, ?, ?, ?)", [sha, "o" + sha, name, email, f"2026-0{i + 1}-01"])
+        con.execute(f"COPY c TO '{hist / 'commits.parquet'}' (FORMAT parquet)")
+    hm.write_lineages(hist / "replay" / "history-moves.parquet",
+                      run_dir(env, tag) / "history-views" / "alltime" / "lineages", chunks=1,
+                      memory_limit="256MB", threads=1)
+
+
+def history_config(env):
+    cfg = json.loads(json.dumps(env["config"]))
+    cfg["attributions"] = ["history-token-lineages", "history-commits"]
+    cfg["affiliations"] = ["orgdb-4.9"]
+    return cfg
+
+
+def test_history_attributions_are_defaults(tmp_path):
+    assert runner.load_config()["attributions"] == [
+        "cregit-tokens", "git-blame-lines-c100", "git-blame-lines-plain", "history-token-lineages",
+        "history-commits"]
+    p = tmp_path / "c.json"
+    p.write_text(json.dumps({"attributions": ["history-token-lineages", "history-commits"]}))
+    assert runner.load_config(p)["attributions"] == ["history-token-lineages", "history-commits"]
+
+
+def test_history_attributions_have_a_units_step_and_no_long_step(env):
+    steps = env["make"](cfg=history_config(env)).steps()
+    assert [s.name for s in steps] == [
+        "units.history-token-lineages", "units.history-commits",
+        "measure.history-token-lineages.cregit-unify.orgdb-4.9",
+        "measure.history-commits.cregit-unify.orgdb-4.9", "publish"]
+    assert not any(s.long for s in steps)
+
+
+def test_history_attributions_without_the_history_fail_and_name_it(env):
+    res = env["make"](cfg=history_config(env)).run()
+    assert (res.status, res.step) == ("failed", "units.history-token-lineages")
+    assert "history_measures" in res.detail
+
+
+def test_history_attributions_end_to_end(env):
+    write_history(env)
+    cfg = history_config(env)
+    res = env["make"](cfg=cfg).run()
+    assert res.status == "complete", res
+    assert env["system"].launched == []
+    tables = run_dir(env) / "tables"
+    units = {a: read(run_dir(env) / "units" / f"{a}.parquet") for a in cfg["attributions"]}
+    assert sum(r["count"] for r in units["history-token-lineages"]) == 5
+    assert sorted((r["path"], r["commit"]) for r in units["history-commits"]) == [
+        ("drivers/net/a.c", "oc1"), ("drivers/net/a.c", "oc2"), ("drivers/net/old.c", "oc2"),
+        ("drivers/net/old.c", "oc3"), ("fs/ext9/c.c", "oc2"), ("fs/ext9/c.c", "oc3")]
+    metrics = read(tables / "metrics.parquet")
+    assert {r["attribution"] for r in metrics} == set(cfg["attributions"])
+    kernel = {(r["attribution"], r["layer"]): r for r in metrics
+              if r["subsystem"] == "(all)" and r["subsystem_rule"] == "maintainers-section"}
+    assert kernel["history-commits", "person"]["units"] == 6
+    assert kernel["history-commits", "person"]["files"] == 3
+    assert kernel["history-token-lineages", "person"]["units"] == 5
+    files = {(r["attribution"], r["subsystem_rule"], r["path"]): r for r in read(tables / "files.parquet")}
+    for attr in cfg["attributions"]:
+        for rule in cfg["subsystem_rules"]:
+            old, alive = files[attr, rule, "drivers/net/old.c"], files[attr, rule, "drivers/net/a.c"]
+            assert old["subsystems"] == alive["subsystems"]
+    adapters = {a["name"]: a for a in json.loads(read(tables / "run.parquet")[0]["adapters"])}
+    assert adapters["history-commits"]["settings"]["history"].endswith("history-moves.parquet")
+    assert env["make"](cfg=cfg).run().status == "complete"
+    blob = "".join(json.dumps(read(p), default=str) for p in tables.glob("*.parquet"))
+    for name, email in AUTHORS:
+        assert name not in blob and email not in blob and name.split()[0] not in blob
+
+
+GONE = ("drivers/gone/x.c", 1, "c1", "c2", None)
+GONE_FS = ("fs/eta/x.c", 1, "c2", "c3", None)
+
+
+def _history_run(env, monkeypatch):
+    """A complete run of the two history values with a file that is deleted with its folder, and
+    the stage modules pointed at it."""
+    write_history(env, extra=[GONE, GONE_FS])
+    cfg = history_config(env)
+    assert env["make"](cfg=cfg).run().status == "complete"
+    monkeypatch.setattr(runner, "load_config", lambda *a: json.loads(json.dumps(cfg)))
+    monkeypatch.setattr(runner, "Runner", lambda tag, config: env["make"](tag, config))
+    return cfg
+
+
+def _rows_of(path, **keys):
+    return {(r["attribution"], r["affiliation"], r["subsystem_rule"], r["path"]): r
+            for r in read(path) if all(r[k] == v for k, v in keys.items())}
+
+
+def test_extra_rule_gives_a_deleted_path_of_a_history_value_the_subsystems_of_its_folder(env, monkeypatch):
+    from kota.adapters.subsystem import make_subsystem_adapter
+    from kota.stages import extra_rule
+
+    cfg = _history_run(env, monkeypatch)
+    assert extra_rule.main(["v7.3", "--rule", "top-dir-2", "--min-available-gb", "0"]) == 0
+    extra = _rows_of(run_dir(env) / "tables" / "extra" / "files.parquet", unit_filter="all")
+    raw = make_subsystem_adapter("top-dir-2").subsystems(GONE[0])
+    for attr in cfg["attributions"]:
+        gone = extra[attr, "orgdb-4.9", "top-dir-2", GONE[0]]["subsystems"]
+        assert gone == extra[attr, "orgdb-4.9", "top-dir-2", "drivers/net/a.c"]["subsystems"] == ["drivers/net"]
+        assert gone != list(raw)
+    metrics = read(run_dir(env) / "tables" / "extra" / "metrics.parquet")
+    assert {r["attribution"] for r in metrics} == set(cfg["attributions"])
+    assert not any(r["subsystem"] == "drivers/gone" for r in metrics)
+
+
+def test_unit_filter_gives_a_deleted_path_of_a_history_value_the_subsystems_of_the_main_tables(env, monkeypatch):
+    from kota.stages import unit_filter
+
+    assert {"history-token-lineages", "history-commits"} <= set(unit_filter.ATTRIBUTIONS)
+    cfg = _history_run(env, monkeypatch)
+    argv = ["v7.3", "--filter", "code", "--min-available-gb", "0"]
+    for attr in cfg["attributions"]:
+        argv += ["--attribution", attr]
+    assert unit_filter.main(argv) == 0
+    main = _rows_of(run_dir(env) / "tables" / "files.parquet")
+    code = _rows_of(run_dir(env) / "tables" / "extra" / "files.parquet", unit_filter="code")
+    raw = {a.name: a for a in env["make"](cfg=cfg)._subsystems()}
+    for attr in cfg["attributions"]:
+        for rule in cfg["subsystem_rules"]:
+            k = (attr, "orgdb-4.9", rule, GONE_FS[0])
+            assert code[k]["subsystems"] == main[k]["subsystems"]
+            assert code[k]["subsystems"] == main[attr, "orgdb-4.9", rule, "fs/ext9/c.c"]["subsystems"]
+            assert code[k]["subsystems"] != sorted(raw[rule].subsystems(GONE_FS[0]))
+    types = {r["path"]: r["filetype"] for r in read(run_dir(env) / "tables" / "filetypes.parquet")}
+    assert types[GONE_FS[0]] == "code"
+
+
+def test_the_default_config_runs_all_five_attributions(env):
+    write_history(env)
+    cfg = json.loads(json.dumps(env["config"]))
+    cfg["attributions"] = runner.load_config()["attributions"]
+    assert env["make"](cfg=cfg).run().status == "started"
+    finish_tokens(env)
+    while (res := env["make"](cfg=cfg).run()).status == "started":
+        pass
+    assert (res.status, res.step) == ("complete", "publish"), res
+    metrics = read(run_dir(env) / "tables" / "metrics.parquet")
+    assert {r["attribution"] for r in metrics} == set(cfg["attributions"])

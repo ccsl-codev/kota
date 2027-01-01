@@ -15,6 +15,21 @@ branch) are left out too.
 
 The author times are as git records them: one kernel commit is dated 2085 and some 1970-01
 (Unix time 0). A time series must drop both.
+
+Two attribution values for contribution concentration come from the history. They count the
+whole history up to the tag: deleted code counts the same as surviving code.
+
+- ``history-token-lineages`` (``write_lineage_units``): one unit is one token lineage of
+  ``kota.stages.history_measures.write_lineages`` (a token and its moves count once), alive or
+  deleted, credited to the commit of its first birth. Its path is the path of the alive token, or
+  the last path of a deleted one.
+- ``history-commits`` (``write_commit_units``): one unit is one file change, a pair of a path and
+  a commit that added or removed at least one token of that path (moves too). A commit that
+  changes n files counts n times; ``count`` is always 1.
+
+Both unit tables have the columns of the measure stage (path, commit, author_name,
+author_email, author_time, count) and ``at_tag``: true when the path holds a token that is alive
+at the tag.
 """
 
 from __future__ import annotations
@@ -31,6 +46,9 @@ import duckdb
 from kota.sources.ctp_dataset import GENERATED_HEADER_SUFFIXES, _connect, _lit
 
 COMMIT_COLUMNS = ("sha", "original_sha", "author_name", "author_email", "author_time")
+LINEAGE_ATTRIBUTION = "history-token-lineages"
+COMMIT_ATTRIBUTION = "history-commits"
+HISTORY_ATTRIBUTIONS = (LINEAGE_ATTRIBUTION, COMMIT_ATTRIBUTION)
 
 
 def structural(token: str = "token") -> str:
@@ -92,6 +110,12 @@ def write_units(history: str | os.PathLike, commits: str | os.PathLike,
                 temp_directory: str | os.PathLike | None = None, **kw) -> Path:
     """Write the units to one parquet. chunks > 1 groups the paths in that many hash chunks,
     one at a time, so that the grouping of the whole kernel fits the memory limit."""
+    return _write_chunks(lambda where: units_query(history, commits, where=where, **kw), out,
+                         memory_limit=memory_limit, chunks=chunks, temp_directory=temp_directory)
+
+
+def _write_chunks(query, out: str | os.PathLike, *, memory_limit: str, chunks: int,
+                  temp_directory: str | os.PathLike | None) -> Path:
     out = Path(out)
     out.parent.mkdir(parents=True, exist_ok=True)
     con = _connect(memory_limit)
@@ -101,8 +125,7 @@ def write_units(history: str | os.PathLike, commits: str | os.PathLike,
         con.execute(f"SET temp_directory={_lit(temp_directory or work / 'tmp')}")
         for k in range(chunks):
             where = f"hash(file_path) % {chunks} = {k}" if chunks > 1 else None
-            q = units_query(history, commits, where=where, **kw)
-            con.execute(f"COPY ({q}) TO {_lit(work / f'part-{k:03d}.parquet')} "
+            con.execute(f"COPY ({query(where)}) TO {_lit(work / f'part-{k:03d}.parquet')} "
                         "(FORMAT parquet)")
         con.execute(f"COPY (SELECT * FROM read_parquet({_lit(work / 'part-*.parquet')})) "
                     f"TO {_lit(out)} (FORMAT parquet)")
@@ -110,6 +133,62 @@ def write_units(history: str | os.PathLike, commits: str | os.PathLike,
         con.close()
         shutil.rmtree(work, ignore_errors=True)
     return out
+
+
+def lineage_units_query(lineages: str | os.PathLike, commits: str | os.PathLike) -> str:
+    """The ``history-token-lineages`` units of the lineage parts (a file or a glob)."""
+    return f"""
+        WITH l AS (
+            SELECT path, born_sha, "count",
+                   bool_or(alive) OVER (PARTITION BY path) AS at_tag
+            FROM read_parquet({_lit(lineages)})
+        ), c AS (SELECT * FROM read_parquet({_lit(Path(commits))}))
+        SELECT l.path, coalesce(c.original_sha, l.born_sha) AS "commit",
+               c.author_name, c.author_email, c.author_time,
+               sum(l."count")::BIGINT AS "count", l.at_tag
+        FROM l LEFT JOIN c ON c.sha = l.born_sha
+        GROUP BY ALL"""
+
+
+def write_lineage_units(lineages: str | os.PathLike, commits: str | os.PathLike,
+                        out: str | os.PathLike, *, memory_limit: str = "4GB",
+                        temp_directory: str | os.PathLike | None = None) -> Path:
+    return _write_chunks(lambda _: lineage_units_query(lineages, commits), out,
+                         memory_limit=memory_limit, chunks=1, temp_directory=temp_directory)
+
+
+def commit_units_query(history: str | os.PathLike, commits: str | os.PathLike, *,
+                       where: str | None = None) -> str:
+    """The ``history-commits`` units: one row per path and original commit that added
+    (``born_sha``) or removed (``died_sha``, for a token not alive at the tag) a token of that
+    path. Only tokens that reached the mainline count, as in ``units_query``."""
+    preds = [content_filter()] + ([where] if where else [])
+    return f"""
+        WITH tok AS (
+            SELECT file_path, any_value(born_sha) AS born_sha, any_value(died_sha) AS died_sha,
+                   bool_or(tip_index IS NOT NULL) AS alive
+            FROM read_parquet({_lit(Path(history))})
+            WHERE {" AND ".join(preds)}
+            GROUP BY file_path, token_id
+            HAVING bool_or(mainline_in_sha IS NOT NULL)
+        ), p AS (
+            SELECT file_path, bool_or(alive) AS at_tag FROM tok GROUP BY file_path
+        ), ch AS (
+            SELECT file_path, born_sha AS sha FROM tok WHERE born_sha IS NOT NULL
+            UNION
+            SELECT file_path, died_sha AS sha FROM tok WHERE NOT alive AND died_sha IS NOT NULL
+        ), c AS (SELECT * FROM read_parquet({_lit(Path(commits))}))
+        SELECT DISTINCT ch.file_path AS path, coalesce(c.original_sha, ch.sha) AS "commit",
+               c.author_name, c.author_email, c.author_time, 1::BIGINT AS "count", p.at_tag
+        FROM ch JOIN p USING (file_path) LEFT JOIN c ON c.sha = ch.sha"""
+
+
+def write_commit_units(history: str | os.PathLike, commits: str | os.PathLike,
+                       out: str | os.PathLike, *, memory_limit: str = "4GB", chunks: int = 1,
+                       temp_directory: str | os.PathLike | None = None) -> Path:
+    """Write the ``history-commits`` units to one parquet; chunks as in ``write_units``."""
+    return _write_chunks(lambda where: commit_units_query(history, commits, where=where), out,
+                         memory_limit=memory_limit, chunks=chunks, temp_directory=temp_directory)
 
 
 def write_commits(cregit_db: str | os.PathLike, out: str | os.PathLike,

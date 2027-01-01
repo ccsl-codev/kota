@@ -52,3 +52,9 @@ def test_replace_rows_keeps_the_other_taus_and_adds_fallback(tmp_path):
     with pytest.raises(SystemExit):
         sweep.replace_rows(tmp_path / "short.parquet", tmp_path / "new.parquet", tmp_path / "x.parquet",
                            rules, {0.5, 0.75}, "256MB")
+
+
+@pytest.mark.parametrize("attribution", ["history-token-lineages", "history-commits"])
+def test_sweep_refuses_the_history_attributions(attribution):
+    with pytest.raises(SystemExit, match=f"{attribution}: the sweep does not apply"):
+        _sweep().main(["v7.3", "--attribution", attribution])

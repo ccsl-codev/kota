@@ -3,13 +3,17 @@
     python -m kota.stages.unit_filter v7.3 --filter code
 
 First writes ``tables/filetypes.parquet`` (release, path, filetype; ``kota.filetypes``) for every
-path of ``tables/files.parquet``. Then, for each attribution (default ``cregit-tokens`` and
-``git-blame-lines-c100``) and affiliation of the run config, the measure stage runs with the
+path of ``tables/files.parquet``. Then, for each attribution (default ``cregit-tokens``,
+``git-blame-lines-c100``, ``history-token-lineages`` and ``history-commits``) and affiliation of
+the run config, the measure stage runs with the
 unit filter on every published rule (the run config's, as ``tables/`` has them) and on every
 rule of ``tables/extra/`` (``kota.stages.extra_rule.build_adapter``), and writes under
 ``runs/<tag>/measure-extra/unit-filter-<filter>/<attribution>/<identity>/<affiliation>/``.
 The parts are merged into ``tables/extra/`` with the other extra rows (``extra_rule.merge``);
 there every row has a ``unit_filter`` column, ``all`` for the rows measured on every file.
+The type of a path comes from its name only (``kota.filetypes``), so a path of a history
+attribution that does not exist at the tag has a type too. Its subsystems come from its nearest
+folder, as in the main tables (``Runner.history_subsystems``).
 """
 
 from __future__ import annotations
@@ -23,8 +27,9 @@ from pathlib import Path
 import duckdb
 
 from kota.filetypes import filetype, unit_filter
+from kota.sources.token_history import HISTORY_ATTRIBUTIONS
 
-ATTRIBUTIONS = ("cregit-tokens", "git-blame-lines-c100")
+ATTRIBUTIONS = ("cregit-tokens", "git-blame-lines-c100", *HISTORY_ATTRIBUTIONS)
 
 
 def _lit(value: object) -> str:
@@ -108,7 +113,8 @@ def main(argv: list[str] | None = None) -> int:
                             "unit_filter": args.filter, "rules": [a.name for a in adapters]}
                 with cost.measure(runner.dir / "measure-extra" / "cost", args.tag,
                                   f"measure.{name}.{attr}.{identity_name}.{aff}", settings, out_dir=out) as row:
-                    measure(runner._units_path(attr), release=args.tag, attribution=attr, subsystems=adapters,
+                    measure(runner._units_path(attr), release=args.tag, attribution=attr,
+                            subsystems=runner.history_subsystems(attr, adapters),
                             identity=identity, affiliation=runner._affiliation(aff), out_dir=out,
                             memory_limit=args.memory_limit, tie_break=config["tie_break"], unit_filter=uf)
                 print(json.dumps({"step": f"{attr}.{aff}", "wall_s": row.get("wall_s"), "out": str(out)}), flush=True)

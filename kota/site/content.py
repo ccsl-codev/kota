@@ -6,11 +6,29 @@ import re
 from pathlib import Path
 
 ADAPTERS = {
-    "cregit-tokens": "units are tokens of the source code; each token belongs to the commit that "
-                     "added it, as cregit computes it",
-    "git-blame-lines-c100": "units are lines; each line belongs to the commit that git blame -C100 "
-                            "gives (moved and copied lines keep their first author)",
-    "git-blame-lines-plain": "units are lines; each line belongs to the commit that plain git blame gives",
+    "cregit-tokens": "authorship concentration (surviving code at the tag): units are tokens of the "
+                     "source code; each token belongs to the commit that added it, as cregit computes it",
+    "git-blame-lines-c100": "authorship concentration (surviving code at the tag): units are lines; each "
+                            "line belongs to the commit that git blame -C100 gives (moved and copied lines "
+                            "keep their first author)",
+    "git-blame-lines-plain": "authorship concentration (surviving code at the tag): units are lines; each "
+                             "line belongs to the commit that plain git blame gives",
+    "history-token-lineages": "contribution concentration (activity; date window: the whole history up to "
+                              "the tag): units are token lineages of the token history (a token and "
+                              "its moves count once), alive or deleted; each lineage belongs to the commit "
+                              "of its first birth. Deleted code counts the same as surviving code. A deleted "
+                              "file takes the subsystems of its nearest folder that exists at the tag, else "
+                              "(deleted path), also in the extra subsystem rules and the code unit filter. "
+                              "The expert-rule sweep (the τ values and the DOA rule), the age slices and the "
+                              "heat tree do not apply",
+    "history-commits": "contribution concentration (activity; date window: the whole history up to the "
+                       "tag): a unit is one file change, a commit that added or removed tokens of "
+                       "one file (moves too); a commit that changes n files counts n times. Deleted files "
+                       "count the same as files at the tag, and take the subsystems of their nearest "
+                       "folder that exists at the tag, else (deleted path), also in the extra subsystem "
+                       "rules and the code unit filter. The truck factor counts the commits of each file. "
+                       "The expert-rule sweep (the τ values and the DOA rule), the age slices and the heat "
+                       "tree do not apply",
     "cregit-unify": "persons merged by name and e-mail (cregit-unify)",
     "pilone-alias-2026": "persons merged by the alias list of Pilone and Meirelles (pilone-alias-2026)",
     "dataset-person": "persons as the cregit dataset gives them (dataset-person)",
@@ -42,8 +60,11 @@ LIMITATIONS = [
      "the firm layer it is the pseudo id pre-git-import, which is not a firm. At v6.18 this is 4.8% "
      "of the lines (1.97 M lines in 8,025 files)."),
     ("History and attribution", "Surviving code only.",
-     "Each release shows the code that is alive at its tag. Code that was deleted before the tag "
-     "is not in that release's measures."),
+     "The attributions cregit-tokens, git-blame-lines-c100 and git-blame-lines-plain show the code "
+     "that is alive at the tag (authorship concentration). Code that was deleted before the tag "
+     "is not in their measures. The attributions history-token-lineages and history-commits count "
+     "the activity up to the tag, deleted code too (contribution concentration; date window: the "
+     "whole history up to the tag)."),
     ("History and attribution", "Two attributions differ.",
      "cregit tokens and line blame (-C100 or plain) credit moved and copied code in different ways, "
      "so their numbers are not the same measure. A -C100 blame that runs longer than 3,600 s on one "

@@ -79,6 +79,8 @@
     'cregit-tokens': 'tokens (cregit-tokens)',
     'git-blame-lines-c100': 'lines, git blame -C100',
     'git-blame-lines-plain': 'lines, plain git blame',
+    'history-token-lineages': 'all-time token lineages (contribution)',
+    'history-commits': 'file changes of commits (contribution)',
   };
   const attrLabel = (a) => ATTR_LABEL[a] || a;
   const expLabel = (e) => {
@@ -1966,6 +1968,7 @@
       el('p', { class: 'lede', text: 'How KOTA computes each measure, how the selection works, the adapters of this file and the run metadata.' }),
       el('h2', { text: 'Units, holders and layers' }),
       para(['KOTA takes the source files that are alive at the release tag. An attribution adapter cuts each file into units (tokens or lines) and gives each unit to one commit. An identity adapter maps the author of each commit to a person. An affiliation adapter maps the e-mail address of the author to an organization.',
+        'The attributions cregit-tokens, git-blame-lines-c100 and git-blame-lines-plain count the surviving code at the tag: they measure authorship concentration. The attributions history-token-lineages and history-commits count the activity up to the tag (date window: the whole history up to the tag): they measure contribution concentration. Their files include the deleted files; a deleted file takes the subsystems of its nearest folder that exists at the tag, else the subsystem (deleted path). This rule applies in the main tables, in the extra subsystem rules and in the code unit filter. The same code computes every measure for all attributions. The expert-rule sweep (the τ values and the DOA rule), the age slices and the heat tree do not apply to the two history attributions, so those views have no rows for them.',
         'The person layer has persons as holders. The firm layer has organizations as holders. Four pseudo ids of the firm layer are not firms: independent, free-provider, pre-git-import and unknown. The firm measures leave them out. Firm coverage = units of firms / all units of the subsystem.',
         'A subsystem rule maps each file to zero, one or more subsystems. A file in two subsystems counts in both. Each rule also has the row (all), the whole kernel.']),
       methodRules(),
@@ -2068,7 +2071,9 @@
   };
 
   const GLOSSARY = [
-    ['Unit', 'The smallest piece of code that KOTA counts. With cregit-tokens a unit is a token of the source code; with git blame it is a line. Each unit belongs to the commit that added it.'],
+    ['Unit', 'The smallest piece of code or activity that KOTA counts. With cregit-tokens a unit is a token of the source code; with git blame it is a line. Each unit belongs to the commit that added it. With history-token-lineages a unit is a token lineage of the whole history, alive or deleted; with history-commits it is one file change of a commit.'],
+    ['Authorship concentration', 'The degree to which few holders wrote the surviving code of a part of the kernel, at the tag. The attributions cregit-tokens, git-blame-lines-c100 and git-blame-lines-plain measure it.'],
+    ['Contribution concentration', 'The degree to which few holders did the work on a part of the kernel, counted on activity. Deleted code counts the same as surviving code. The attributions history-token-lineages and history-commits measure it (date window: the whole history up to the tag).'],
     ['Holder', 'A person or an organization that holds units. A person holds the units of the commits that the person wrote. An organization holds the units of its persons.'],
     ['Layer', 'The person layer has persons as holders. The firm layer has organizations as holders.'],
     ['Pseudo holder', 'A holder of the firm layer that is not a firm: independent (a developer with no firm), free-provider (an address of a free mail provider), pre-git-import (the first git commit of 2005) and unknown. The firm measures leave them out.'],
@@ -2103,10 +2108,10 @@
     ['Trailer', 'A footer line of a commit message, for example “Reviewed-by: name <address>”.'],
     ['Self-review share', 'Of the Reviewed-by or Acked-by trailers where the reviewer and the author both map to a firm and are not the same person: the share where it is the same firm.'],
     ['Patch flow', 'The trees (git repositories and branches) that carry patches into the mainline, and the merges between them.'],
-    ['Attribution adapter', 'The adapter that cuts files into units and gives each unit to a commit (cregit-tokens, git-blame-lines-c100, git-blame-lines-plain).'],
+    ['Attribution adapter', 'The adapter that splits files into units and gives each unit to a commit: cregit-tokens, git-blame-lines-c100 and git-blame-lines-plain (surviving code, authorship concentration); history-token-lineages and history-commits (the whole history, contribution concentration).'],
     ['Identity adapter', 'The adapter that maps commit authors to persons (for example cregit-unify).'],
     ['Affiliation adapter', 'The adapter that maps e-mail addresses to organizations (for example orgdb-4.9).'],
-    ['Release', 'A kernel tag (for example v7.3). Each release measures the code that is alive at the tag.'],
+    ['Release', 'A kernel tag (for example v7.3). With the surviving-code attributions, each release measures the code that is alive at the tag. With the history attributions, it counts the history up to the tag.'],
   ];
   // ---------- tree names: the names of the patch-flow trees ----------
   const TN = { src: 'all', q: '', show: 250 };

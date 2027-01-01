@@ -22,7 +22,7 @@ existing path gets the rule's subsystems. Any other path gets the subsystems of 
 parent folder (the root left out) that holds an existing path: the set of subsystems that most
 existing paths under that folder have (ties: the smallest sorted set). A path with no such folder
 is ``DELETED_PATH``. ``paths.parquet`` gives the source of each path: ``tag``, ``folder`` or
-``none``.
+``none``. ``HistoryPathAdapter`` applies the same rule in the measure stage.
 
 Holders are as in the measure stage: the person id of ``identity`` and the organization of
 ``affiliation`` for the author of a commit. ``NON_FIRMS`` are kept as rows but are not firms:
@@ -206,6 +206,19 @@ def subsystem_resolver(adapter: SubsystemAdapter, existing: Iterable[str]
         return [DELETED_PATH], "none", None
 
     return resolve
+
+
+class HistoryPathAdapter:
+    """A subsystem rule for the paths of the whole history: ``subsystem_resolver`` of ``adapter``
+    over the ``existing`` paths, so a deleted path takes the subsystems of its nearest folder. The
+    measure stage uses it for the units of ``kota.sources.token_history.HISTORY_ATTRIBUTIONS``."""
+
+    def __init__(self, adapter: SubsystemAdapter, existing: Iterable[str]) -> None:
+        self.name = adapter.name
+        self._resolve = subsystem_resolver(adapter, existing)
+
+    def subsystems(self, path: str) -> list[str]:
+        return self._resolve(path)[0]
 
 
 def _partition(con, subsystems: Sequence[SubsystemAdapter], out: Path) -> tuple[dict, dict]:

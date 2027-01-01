@@ -627,3 +627,36 @@ def test_page_ranks_the_fate_shares_and_the_patch_flow_concentration():
     assert "{ c: (x) => x.c, pa: (x) => x.pa, fa: (x) => x.fa," in h
     assert "{ n: (x) => x.n, ph: (x) => x.ph, fh: (x) => x.fh," in h
     assert h.count("and the equal-holders values have no position") == 2
+
+
+def test_history_attributions_show_with_the_concept_they_measure(tmp_path):
+    from kota.runner import BLAME_PREFIX, TOKENS
+    from kota.sources.token_history import HISTORY_ATTRIBUTIONS
+
+    run = make_run(tmp_path / "runs")
+    with duckdb.connect() as con:
+        for t in ("metrics", "holders", "files"):
+            p = run / "tables" / f"{t}.parquet"
+            parts = " UNION ALL ".join(
+                f"SELECT * REPLACE ('{a}' AS attribution) FROM '{p}'" for a in ("cregit-tokens", *HISTORY_ATTRIBUTIONS))
+            con.execute(f"COPY ({parts}) TO '{p}.new' (FORMAT parquet)")
+            Path(f"{p}.new").replace(p)
+    out = tmp_path / "site" / "x.html"
+    site.build(["vt"], out, [tmp_path / "runs"], mirror=None)
+    b = decode(out.read_text())
+    rel = b["releases"][0]
+    assert {c["attribution"] for c in rel["combos"]} == {"cregit-tokens", *HISTORY_ATTRIBUTIONS}
+    for a in HISTORY_ATTRIBUTIONS:
+        assert f"{a}|cregit-unify|orgdb-4.9|maintainers-list" in rel["subsystems"]
+        text = b["text"]["adapters"][a]
+        assert text.startswith("contribution concentration (activity; date window: the whole history up to the tag)")
+        assert "also in the extra subsystem rules and the code unit filter" in text
+        assert "The expert-rule sweep (the τ values and the DOA rule), the age slices and the heat tree do not apply" in text
+    for a in (TOKENS, BLAME_PREFIX + "c100", BLAME_PREFIX + "plain"):
+        assert b["text"]["adapters"][a].startswith("authorship concentration (surviving code at the tag)")
+    js = (Path(site.__file__).parent / "app.js").read_text()
+    for a in HISTORY_ATTRIBUTIONS:
+        assert f"'{a}':" in js
+    assert "no date window" not in out.read_text() and "no date window" not in js
+    assert "measure it (date window: the whole history up to the tag)." in js
+    assert "so those views have no rows for them." in js

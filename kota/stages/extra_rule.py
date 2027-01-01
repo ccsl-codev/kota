@@ -13,7 +13,9 @@ unless the part was measured with a unit filter (``kota.stages.unit_filter``).
 ``tables/files.parquet``, so the folders are the same for every attribution, and MAINTAINERS
 comes from ``tables/sections.parquet`` (as in ``kota.adapters.adaptive_report``).
 ``patchflow-tree-*`` rules read ``patchflow-tree/file_trees.parquet``
-(``python -m kota.stages.patchflow_tree``).
+(``python -m kota.stages.patchflow_tree``). For a history attribution
+(``kota.sources.token_history.HISTORY_ATTRIBUTIONS``) a path that does not exist at the tag takes
+the subsystems of its nearest folder, as in the main tables (``Runner.history_subsystems``).
 """
 
 from __future__ import annotations
@@ -110,7 +112,7 @@ def main(argv: list[str] | None = None) -> int:
                                   f"measure.{args.rule}.{attr}.{identity_name}.{aff}", settings,
                                   out_dir=out) as row:
                     measure(runner._units_path(attr), release=args.tag, attribution=attr,
-                            subsystems=[adapter], identity=identity,
+                            subsystems=runner.history_subsystems(attr, [adapter]), identity=identity,
                             affiliation=runner._affiliation(aff), out_dir=out,
                             memory_limit=args.memory_limit, tie_break=config["tie_break"])
                 print(json.dumps({"step": f"{attr}.{aff}", "wall_s": row.get("wall_s"),

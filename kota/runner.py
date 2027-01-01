@@ -10,6 +10,16 @@ Layout under ``runs/<tag>/``: ``tokens/`` (the ctp run), ``blame/<preset>/`` (li
 ``units/<attribution>.parquet``, ``measure/<attribution>/<identity>/<affiliation>/``,
 ``cost/``, ``steps/`` and the published ``tables/``.
 
+The history attributions (``history-token-lineages``, ``history-commits``; see
+``kota.sources.token_history``) have no long step: their units step reads the token history
+of ``history/<tag>/`` (``replay/history-moves.parquet``, ``commits.parquet``) and the lineages
+of ``runs/<tag>/history-views/alltime/lineages/`` (``python -m kota.stages.history_measures``).
+They are in the default config, so a default run needs the history stages first; without their
+output the units step stops with an error that names the missing input. Each measure of their
+units, also the extra rules and unit filters of ``kota.stages.extra_rule`` and
+``kota.stages.unit_filter``, maps a path that does not exist at the tag to the subsystems of its
+nearest folder (``Runner.history_subsystems``, ``history_measures.HistoryPathAdapter``).
+
 The identity ``pilone-alias-2026`` is measured only on ``git-blame-lines-plain`` units, whose
 blame identities it is built from, and only with the ``pilone-meirelles-2026`` rule; other
 pairings are skipped and logged as ``SKIP ...``.
@@ -35,6 +45,7 @@ from pathlib import Path
 import duckdb
 
 from kota import __version__, cost, releases
+from kota.sources.token_history import COMMIT_ATTRIBUTION, HISTORY_ATTRIBUTIONS, LINEAGE_ATTRIBUTION
 from kota.stages import sections, tokens as tok
 
 WORK_ROOT = tok.WORK_ROOT
@@ -51,7 +62,8 @@ KEY_CHECK = "kota-runner/key-check"
 log = logging.getLogger("kota.runner")
 
 DEFAULT_CONFIG: dict = {
-    "attributions": [TOKENS, "git-blame-lines-c100", "git-blame-lines-plain"],
+    "attributions": [TOKENS, "git-blame-lines-c100", "git-blame-lines-plain", LINEAGE_ATTRIBUTION,
+                     COMMIT_ATTRIBUTION],
     "subsystem_rules": ["maintainers-list", "maintainers-section"],
     "identities": ["cregit-unify"],
     "affiliations": ["orgdb-4.9", "orgdb-4.9-parent"],
@@ -103,6 +115,12 @@ def digest(path: Path, known: dict | None = None) -> dict:
     if known and known.get("size") == st.st_size and known.get("mtime_ns") == st.st_mtime_ns:
         return known
     return {"sha256": _sha_file(Path(path)), "size": st.st_size, "mtime_ns": st.st_mtime_ns}
+
+
+def _stat_digest(path: Path) -> dict:
+    """Path, size and mtime: enough to see that a large source table of another stage changed."""
+    st = Path(path).stat()
+    return {"path": str(Path(path).resolve()), "size": st.st_size, "mtime_ns": st.st_mtime_ns}
 
 
 def _write_atomic(path: Path, text: str) -> None:
@@ -159,7 +177,7 @@ def validate_config(config: dict) -> None:
     from kota.metrics.core import TIE_BREAKS
 
     for a in config["attributions"]:
-        if a == TOKENS:
+        if a == TOKENS or a in HISTORY_ATTRIBUTIONS:
             continue
         preset = a.removeprefix(BLAME_PREFIX)
         if not a.startswith(BLAME_PREFIX) or preset not in PRESETS:
@@ -356,6 +374,8 @@ class Runner:
         for attr in cfg["attributions"]:
             if attr == TOKENS:
                 out += [Step("tokens", "tokens", long=True), Step(f"units.{TOKENS}", "units", attribution=TOKENS)]
+            elif attr in HISTORY_ATTRIBUTIONS:
+                out.append(Step(f"units.{attr}", "units", attribution=attr))
             else:
                 preset = attr.removeprefix(BLAME_PREFIX)
                 out += [Step(f"blame.{preset}", "blame", long=True, attribution=attr, preset=preset),
@@ -427,6 +447,11 @@ class Runner:
             return {"tag": self.tag, "commit": self.commit, "name": self.name, "mask": tok.MASK}
         if step.kind == "blame":
             return {"commit": self.commit, "settings": self._blame_adapter(step.preset).settings()}
+        if step.kind == "units" and step.attribution in HISTORY_ATTRIBUTIONS:
+            src = self._history_sources(step.attribution)
+            if not all(p.exists() for p in src.values()):
+                return None
+            return {"source": {k: _stat_digest(p) for k, p in src.items()}, "attribution": step.attribution}
         if step.kind == "units":
             up = "tokens" if step.attribution == TOKENS else f"blame.{step.preset}"
             sha = self._output_sha(up)
@@ -613,6 +638,27 @@ class Runner:
     def _units_path(self, attribution: str) -> Path:
         return self.dir / "units" / f"{attribution}.parquet"
 
+    def _history_sources(self, attribution: str) -> dict[str, Path]:
+        hist = self.work_root / "history" / self.tag
+        if attribution == LINEAGE_ATTRIBUTION:
+            return {"lineages": self.dir / "history-views" / "alltime" / "lineages" / "done.json",
+                    "commits": hist / "commits.parquet"}
+        return {"history": hist / "replay" / "history-moves.parquet", "commits": hist / "commits.parquet"}
+
+    def _history_units(self, attribution: str, out: Path) -> None:
+        from kota.sources import token_history as th
+        from kota.stages.history_measures import CHUNKS
+
+        src = self._history_sources(attribution)
+        missing = [str(p) for p in src.values() if not p.exists()]
+        if missing:
+            raise RunnerError(f"{attribution} needs {', '.join(missing)} (kota.stages.history_measures)")
+        mem = self.config["memory_limit"]
+        if attribution == LINEAGE_ATTRIBUTION:
+            th.write_lineage_units(src["lineages"].parent / "part-*.parquet", src["commits"], out, memory_limit=mem)
+        elif attribution == COMMIT_ATTRIBUTION:
+            th.write_commit_units(src["history"], src["commits"], out, memory_limit=mem, chunks=CHUNKS)
+
     def _run_units(self, step: Step) -> State:
         from kota.sources import ctp_dataset
 
@@ -623,6 +669,8 @@ class Runner:
         with cost.measure(self.dir / "cost", self.tag, step.name, {"memory_limit": mem}, out_dir=out.parent):
             if step.attribution == TOKENS:
                 ctp_dataset.write_units(self._dataset(), tmp, memory_limit=mem)
+            elif step.attribution in HISTORY_ATTRIBUTIONS:
+                self._history_units(step.attribution, tmp)
             else:
                 glob = self._blame_dir(step.preset) / "lines-*.parquet"
                 with duckdb.connect() as con:
@@ -654,6 +702,25 @@ class Runner:
             log.warning("SKIP subsystem rules %s for %s: it pairs only with %s",
                         ", ".join(skipped), identity, ", ".join(rules))
         return [a for a in self._subsystems() if a.name in rules]
+
+    def _measure_subsystems(self, step: Step) -> list:
+        return self.history_subsystems(step.attribution, self._subsystems_for(step.identity))
+
+    def history_subsystems(self, attribution: str, adapters: list) -> list:
+        """The subsystem rules for a measure of the ``attribution`` units: ``adapters`` as they
+        are, or for a history attribution each one wrapped in ``HistoryPathAdapter`` over the
+        paths of the units that exist at the tag."""
+        adapters = list(adapters)
+        if attribution not in HISTORY_ATTRIBUTIONS:
+            return adapters
+        from kota.stages.history_measures import HistoryPathAdapter
+
+        with duckdb.connect() as con:
+            con.execute(f"SET memory_limit={_lit(self.config['memory_limit'])}")
+            existing = [r[0] for r in con.execute(
+                f"SELECT DISTINCT path FROM read_parquet({_lit(self._units_path(attribution))}) WHERE at_tag"
+            ).fetchall()]
+        return [HistoryPathAdapter(a, existing) for a in adapters]
 
     def _history_pairs(self) -> set[tuple[str, str]]:
         pairs: set[tuple[str, str]] = set()
@@ -716,7 +783,7 @@ class Runner:
         inputs = self.inputs(step)
         with cost.measure(self.dir / "cost", self.tag, step.name, settings, out_dir=out):
             paths = measure(self._units_path(step.attribution), release=self.tag,
-                            attribution=step.attribution, subsystems=self._subsystems_for(step.identity),
+                            attribution=step.attribution, subsystems=self._measure_subsystems(step),
                             identity=self._identity(step.identity),
                             affiliation=self._affiliation(step.affiliation), out_dir=out,
                             memory_limit=self.config["memory_limit"], tie_break=self.config["tie_break"])
@@ -743,6 +810,9 @@ class Runner:
                 out.append({"kind": "attribution", "name": TOKENS,
                             "version": f"ctp {rec.get('ctp_commit')} cregit {rec.get('cregit_commit')}",
                             "settings": rec.get("settings")})
+            elif attr in HISTORY_ATTRIBUTIONS:
+                out.append({"kind": "attribution", "name": attr, "version": kota,
+                            "settings": {k: str(p) for k, p in self._history_sources(attr).items()}})
             else:
                 preset = attr.removeprefix(BLAME_PREFIX)
                 git = subprocess.run(["git", "--version"], capture_output=True, text=True).stdout.strip()

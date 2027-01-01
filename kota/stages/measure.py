@@ -34,9 +34,17 @@ published before it existed; readers take a missing column as ``all``.
 Files: one row per file and subsystem rule; ``subsystems`` lists the rule's subsystems of the
 file, sorted, ``[]`` when none (``(all)`` is left out). ``person_top_share`` is of the file's
 units, ``firm_units``/``firm_holders``/``firm_top_share`` count firms only (``NON_FIRMS``
-out). ``first_author_time``/``last_author_time``/``commits`` cover the surviving units only;
-the git-log creation date, last change and commit count of Pilone & Meirelles section 5, and
-``wc -l`` for token units, are not here.
+out). ``first_author_time``/``last_author_time``/``commits`` cover the units of the table: the
+surviving units, or for the history attributions every unit of the history; the git-log creation
+date, last change and commit count of Pilone & Meirelles section 5, and ``wc -l`` for token
+units, are not here.
+
+History attributions (``kota.sources.token_history.HISTORY_ATTRIBUTIONS``): the units of
+``history-token-lineages`` and ``history-commits`` count the whole history, deleted code too, so
+they measure contribution concentration; the other attributions count the surviving code at the
+tag (authorship concentration). The same code computes every measure for all of them. The
+``doa-avelino-2016`` rule does not apply to the history attributions: its history covers the
+files of the tag only, so a deleted file would have no expert. ``measure`` refuses the pair.
 """
 
 from __future__ import annotations
@@ -52,6 +60,7 @@ import duckdb
 from kota.adapters.base import NON_FIRMS, AffiliationAdapter, IdentityAdapter, SubsystemAdapter
 from kota.metrics.core import EXPERT_THRESHOLD, SHARE_RULE, TIE_BREAKS, log2_ratio, summary, tf_ratio
 from kota.metrics.doa import DOA_RULE
+from kota.sources.token_history import HISTORY_ATTRIBUTIONS
 
 ALL = "(all)"
 LAYERS = {"person": frozenset(), "firm": NON_FIRMS}
@@ -291,6 +300,8 @@ def measure(
         raise ValueError("expert_rules is empty")
     if any(r == DOA_RULE for r, *_ in expert_rules) and history is None:
         raise ValueError(f"{DOA_RULE} needs the history table")
+    if any(r == DOA_RULE for r, *_ in expert_rules) and attribution in HISTORY_ATTRIBUTIONS:
+        raise ValueError(f"{DOA_RULE} does not apply to {attribution}: its history has the files of the tag only")
     keys = {"release": release, "attribution": attribution, "identity": identity.name,
             "affiliation": affiliation.name, "tie_break": tie_break}
     if unit_filter is not None:

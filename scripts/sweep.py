@@ -38,6 +38,9 @@ rule and every expert rule of ``SWEEP``. It writes under ``runs/<tag>/sweep/`` o
 - ``cost/``: the time and peak private memory of each step.
 
 A step whose ``done.json`` holds the same settings is not measured again (``--redo`` does).
+
+The history attributions (``kota.sources.token_history.HISTORY_ATTRIBUTIONS``) are refused with
+an error: the DOA rule does not apply to them (``kota.stages.measure``).
 ``adaptive-dir-*`` and ``patchflow-tree-*`` rules are built as ``kota.stages.extra_rule``
 builds them, the other rules as ``kota run`` does. ``SWEEP`` can be changed here, with
 ``--attribution`` and ``--unit-filter``, or with the ``sweep`` table of a KOTA config file
@@ -68,6 +71,7 @@ from kota.filetypes import unit_filter
 from kota.metrics.core import SHARE_RULE
 from kota.metrics.doa import DOA_RULE
 from kota.runner import Runner, System, load_config
+from kota.sources.token_history import HISTORY_ATTRIBUTIONS
 from kota.stages.extra_rule import build_adapter
 from kota.stages.history import history
 from kota.stages.measure import ALL, _lit, measure
@@ -180,6 +184,9 @@ def main(argv: list[str] | None = None) -> int:
     for key in ("attributions", "unit_filters"):
         if getattr(args, key):
             sweep[key] = getattr(args, key)
+    if history_values := [a for a in sweep["attributions"] if a in HISTORY_ATTRIBUTIONS]:
+        raise SystemExit(f"sweep: {', '.join(history_values)}: the sweep does not apply to the history "
+                         "attributions (the DOA rule does not apply to them)")
     sub_rules = list(sweep["subsystem_rules"])
     config["subsystem_rules"] = [r for r in sub_rules if not r.startswith(EXTRA_PREFIXES)]
     config["memory_limit"] = sweep["memory_limit"]
